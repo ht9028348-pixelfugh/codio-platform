@@ -1,15 +1,25 @@
 "use client";
 
 import React, { useState } from "react";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, SupabaseClient } from "@getSupabase()!/getSupabase()!-js";
 
 const supabaseUrl =
   process.env.NEXT_PUBLIC_SUPABASE_URL ||
-  "https://hawbihuiehocabxgxnmf.supabase.co";
+  "https://hawbihuiehocabxgxnmf.getSupabase()!.co";
 const supabaseKey =
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   "sb_publishable_p7bXpqrEt9ZevZUlDBatng_qW2u9jdw";
-const supabase = createClient(supabaseUrl, supabaseKey);
+
+let cachedSupabase: SupabaseClient | null = null;
+
+function getSupabase(): SupabaseClient | null {
+  if (typeof window === "undefined") return null;
+  if (!supabaseUrl || !supabaseKey) return null;
+  if (!cachedSupabase) {
+    cachedSupabase = createClient(supabaseUrl, supabaseKey);
+  }
+  return cachedSupabase;
+}
 
 interface StudentProfile {
   id: string;
@@ -1261,7 +1271,7 @@ export default function CodioPlatform() {
       return;
     }
     setAuthLoading(true);
-    const { data, error } = await supabase
+    const { data, error } = await getSupabase()!
       .from("qureo_students")
       .select("*")
       .eq("password", loginPassword.trim())
@@ -1287,7 +1297,7 @@ export default function CodioPlatform() {
     }
     setAuthLoading(true);
 
-    const { data: existing } = await supabase
+    const { data: existing } = await getSupabase()!
       .from("qureo_students")
       .select("id")
       .eq("password", regPassword.trim());
@@ -1298,7 +1308,7 @@ export default function CodioPlatform() {
       return;
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await getSupabase()!
       .from("qureo_students")
       .insert([
         {
@@ -1341,7 +1351,7 @@ export default function CodioPlatform() {
     };
     setStudent(updatedProfile);
 
-    await supabase
+    await getSupabase()!
       .from("qureo_students")
       .update({
         completed_lessons: updatedCompleted,
