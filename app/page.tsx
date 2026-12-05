@@ -1,11 +1,11 @@
 "use client";
 
 import React, { useState } from "react";
-import { createClient, SupabaseClient } from "@supabase/supabase-js"
+import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
 const supabaseUrl =
   process.env.NEXT_PUBLIC_SUPABASE_URL ||
- "https://hawbihuiehocabxgxnmf.supabase.co";
+  "https://hawbihuiehocabxgxnmf.supabase.co";
 const supabaseKey =
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   "sb_publishable_p7bXpqrEt9ZevZUlDBatng_qW2u9jdw";
@@ -84,6 +84,92 @@ const normalizeCode = (raw: string) =>
 
 const compactCode = (raw: string) => normalizeCode(raw).replace(/\s+/g, "");
 
+function executeUserJs(rawCode: string): {
+  logs: string[];
+  runtimeError?: string;
+} {
+  const logs: string[] = [];
+  const normalized = normalizeCode(rawCode);
+  if (!normalized) {
+    return { logs };
+  }
+
+  const sandboxConsole = {
+    log: (...args: unknown[]) => {
+      logs.push(
+        args
+          .map((arg) => {
+            if (typeof arg === "object" && arg !== null) {
+              try {
+                return JSON.stringify(arg);
+              } catch {
+                return String(arg);
+              }
+            }
+            return String(arg);
+          })
+          .join(" ")
+      );
+    },
+  };
+
+  try {
+    const runner = new Function("console", normalized);
+    runner(sandboxConsole);
+    return { logs };
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "حدث خطأ أثناء تشغيل الكود.";
+    return { logs, runtimeError: message };
+  }
+}
+
+function buildRepairableFeedback(
+  rawCode: string,
+  checkRes: CheckResult,
+  execRes: { logs: string[]; runtimeError?: string }
+): { isValid: boolean; errorHint: string; output: string } {
+  const printedOutput = execRes.logs.join("\n");
+
+  if (execRes.runtimeError) {
+    let repairTip =
+      "تأكد من إغلاق الأقواس () و {} وعلامات التنصيص \"\" بشكل صحيح، ومن تعريف أي متغير أو دالة قبل استخدامها.";
+    const errLower = execRes.runtimeError.toLowerCase();
+    if (errLower.includes("is not defined")) {
+      repairTip =
+        "استخدمت متغيراً أو دالة لم يتم تعريفها بعد (مثل let أو function أو console.log). عرّفها أولاً أو راجع تهجئة الاسم والحروف الكبيرة/الصغيرة.";
+    } else if (errLower.includes("unexpected") || errLower.includes("syntax")) {
+      repairTip =
+        "يوجد خطأ في صياغة الكود (SyntaxError). راجع الأقواس وعلامات التنصيص والفواصل المنقوطة (;) ثم أعد المحاولة.";
+    }
+
+    return {
+      isValid: false,
+      errorHint: `سبب الخطأ: ${execRes.runtimeError}. طريقة الإصلاح: ${repairTip}`,
+      output: printedOutput || `Error: ${execRes.runtimeError}`,
+    };
+  }
+
+  if (checkRes.ok) {
+    return {
+      isValid: true,
+      errorHint: "",
+      output: printedOutput || checkRes.out || "OK",
+    };
+  }
+
+  const baseHint = checkRes.hint || "الكود لا يحقق المطلوب في هذه الخطوة بعد.";
+  const extraHint = !rawCode.includes("console.log")
+    ? " تأكد من استخدام console.log() لطباعة النتيجة المطلوبة."
+    : "";
+
+  return {
+    isValid: false,
+    errorHint: `سبب الخطأ: ${baseHint}${extraHint} عدّل الكود ثم اضغط «تشغيل وفحص الكود» مرة أخرى.`,
+    output: printedOutput || "لم يتم إنتاج مخرجات مطابقة بعد.",
+  };
+}
+
 function createStandardLevel(
   levelId: number,
   topicName: string,
@@ -111,10 +197,33 @@ function createStandardLevel(
   const wrap =
     (fn: (c: string, comp: string) => CheckResult) =>
     (raw: string) => {
-      const res = fn(normalizeCode(raw), compactCode(raw));
-      return res.ok
-        ? { isValid: true, output: res.out || "OK" }
-        : { isValid: false, errorHint: res.hint || "راجع الكود وحاول مرة أخرى." };
+      const normalized = normalizeCode(raw);
+      const compacted = compactCode(raw);
+      const execRes = executeUserJs(raw);
+      const ruleRes = fn(normalized, compacted);
+
+      const printed = execRes.logs.join("\n").trim();
+      const expectedOut = (ruleRes.out || "").trim();
+
+      const outputMatches =
+        !execRes.runtimeError &&
+        printed.length > 0 &&
+        expectedOut.length > 0 &&
+        printed === expectedOut;
+
+      const combinedCheck: CheckResult =
+        ruleRes.ok || outputMatches
+          ? { ok: true, out: printed || expectedOut || "OK" }
+          : ruleRes;
+
+      const evaluated = buildRepairableFeedback(raw, combinedCheck, execRes);
+      return evaluated.isValid
+        ? { isValid: true, output: evaluated.output }
+        : {
+            isValid: false,
+            errorHint: evaluated.errorHint,
+            output: evaluated.output,
+          };
     };
 
   return [
@@ -177,7 +286,11 @@ function createStandardLevel(
         dialogue: [
           {
             speaker: "teacher" as const,
-            text: `السؤال ${idx + 1} من 5 في اختبار ${topicName}: اكتب الكود الصحيح كاملاً ثم اضغط تشغيل وفحص الكود.`,
+            text: `وصلنا إلى السؤال ${idx + 1} من 5 في اختبار ${topicName}. اقرأ المطلوب بتركيز، واكتب الكود بنفسك ثم اضغط «تشغيل وفحص الكود».`,
+          },
+          {
+            speaker: "student" as const,
+            text: "تمام يا أستاذ ألفا! هركز في المطلوب وهكتب الكود خطوة بخطوة وأشغّله.",
           },
         ],
         taskPrompt: q.prompt,
@@ -190,49 +303,59 @@ function createStandardLevel(
 }
 
 const ALL_LESSONS: Lesson[] = [
-  // المستوى 1
+  // ==========================================
+  // المستوى 1: الطباعة والمتغيرات والقصص البرمجية
+  // ==========================================
   ...createStandardLevel(
     1,
     "المستوى 1",
-    "الطباعة والتعارف مع الأستاذ ألفا",
+    "مغامرة الطباعة الأولى مع الأستاذ ألفا",
     [
       {
         speaker: "teacher",
-        text: "أهلاً بك في رحلة البرمجة على CODIO! تقدر تشتغل من الموبايل أو اللابتوب بنفس الكفاءة. أول خطوة إننا نرسل رسالة واضحة للنظام عشان نعرف إنه شغال.",
-        codeExample: 'console.log("Start Game");',
+        text: "أهلاً بك يا بطل في CODIO! تخيل إننا داخل غرفة تحكم لعبة جديدة، والشاشة لسه نايمة ومش بترد علينا. إزاي نصحّيها ونخليها تتكلم؟",
       },
       {
         speaker: "student",
-        text: "جميل جداً! يعني أي رسالة عايز أظهرها في شاشة التنفيذ بكتبها جوه console.log().",
+        text: "بصراحة مش عارف يا أستاذ ألفا، هل بنكلمها عادي ولا في أمر برمجي معين بيظهر الكلام على الشاشة؟",
       },
       {
         speaker: "teacher",
-        text: 'بالظبط، وبنحط النص بين علامتي تنصيص "" ونقفل السطر بفاصلة منقوطة (;). جرّب تطبع جملة "Hello Code".',
+        text: 'في JavaScript بنستخدم أمر console.log() عشان نطبع أي رسالة نشوفها بعنينا في مخرجات التنفيذ، وبنحط الكلام بين علامتي تنصيص "" ونقفل السطر بفاصلة منقوطة (;).',
+        codeExample: 'console.log("Game Ready");',
+      },
+      {
+        speaker: "student",
+        text: "تمام جداً! يعني المثال طبع Game Ready عشان نعرف إن النظام شغال. طيب لو أنا عايز أبدأ رحلتي وأطبع رسالة ترحيب مختلفة بنفسي؟",
       },
     ],
-    'اكتب كود يطبع "Hello Code" منتهياً بفاصلة منقوطة (;).',
-    'console.log("Hello Code");',
+    'في التحدي ده غيّر الرسالة عن المثال؛ اكتب كود يطبع "Start Adventure" منتهياً بفاصلة منقوطة (;).',
+    'console.log("Start Adventure");',
     (c) =>
-      c.includes("console.log") && c.toLowerCase().includes("hello code") && c.endsWith(";")
-        ? { ok: true, out: "Hello Code" }
-        : { ok: false, hint: 'استخدم console.log("Hello Code"); وتأكد من الفاصلة المنقوطة ;.' },
-    "قصة رحلة الصيد وبناء كود متعدد الأسطر",
+      c.includes("console.log") && c.includes("Start Adventure") && c.endsWith(";")
+        ? { ok: true, out: "Start Adventure" }
+        : {
+            ok: false,
+            hint: 'اكتب console.log("Start Adventure"); وتأكد من علامات التنصيص والفاصلة المنقوطة ; في النهاية.',
+          },
+    "قصة رحلة الصيد وبناء كود متدرج السطور",
     [
       {
         speaker: "student",
-        text: "يا أستاذ، أنا طلعت رحلة صيد؛ في البداية اصطدت 0 سمكة، وبعدين اصطدت 3 سمكات، وبالليل اصطدت 10 سمكات كمان! إزاي أكتب كود يحسبهم؟",
+        text: "يا أستاذ، أنا طلعت رحلة صيد؛ في البداية كان معايا 0 سمكة، وبعد شوية اصطدت 4 سمكات، وبالليل اصطدت 6 سمكات كمان. إزاي أحكي القصة دي بالكود؟",
       },
       {
         speaker: "teacher",
-        text: "قصة رائعة! بنبدأ بمتغير let fish = 0; ثم نحدث قيمته سطر ورا سطر بإضافة 3 ثم إضافة 10، وفي الآخر نطبع fish.",
-        codeExample: "let fish = 0;\nfish = fish + 3;\nfish = fish + 10;\nconsole.log(fish);",
+        text: "برافو عليك! زي ما بنحكي القصة بالترتيب، في البرمجة بنبدأ بمتغير let catchCount = 0; وبعدين بنزوّده خطوة ورا خطوة، وفي الآخر نطبع المجموع النهائي.",
+        codeExample:
+          "let catchCount = 0;\ncatchCount = catchCount + 4;\ncatchCount = catchCount + 6;\nconsole.log(catchCount);",
       },
       {
         speaker: "student",
-        text: "كده الكود بقى واضح كأنه قصة متسلسلة خطوة بخطوة!",
+        text: "تمام! كده كل سطر بيكمّل السطر اللي قبله زي قواعد النحو لما بنبني جملة على جملة. لو رحلتي كانت بصيد مختلف وأرقام مختلفة أعملها إزاي؟",
       },
     ],
-    "اكتب كوداً كاملاً: let fish = 0; ثم أضف 3 ثم أضف 10 ثم اطبع fish.",
+    "ابنِ كوداً متسلسلاً بنفس الأسلوب ولكن بأرقام مختلفة: ابدأ بـ let fish = 0; ثم أضف 3 ثم أضف 10 ثم اطبع fish.",
     "let fish = 0;\nfish = fish + 3;\nfish = fish + 10;\nconsole.log(fish);",
     (_, comp) =>
       comp.includes("letfish=0;") &&
@@ -244,39 +367,46 @@ const ALL_LESSONS: Lesson[] = [
             ok: false,
             hint: "اكتب الأسطر الأربعة كاملة: let fish = 0; ثم fish = fish + 3; ثم fish = fish + 10; ثم console.log(fish);",
           },
-    "تسمية المتغيرات بوضوح وتنظيم الكود",
+    "تسمية المتغيرات بوضوح وبناء ملف تعريف بسيط",
     [
       {
         speaker: "teacher",
-        text: "في المشاريع الكبيرة، اسم المتغير لازم يدل على معناه؛ مثلاً playerName لاسم اللاعب بدل اسم غامض.",
-        codeExample: 'let playerName = "Omar";\nconsole.log(playerName);',
+        text: "تخيل عندك 20 صندوق متشابهين ومش مكتوب عليهم حاجة؛ هتتوه لما تدور على حاجة! المتغير في البرمجة زي الصندوق اللي لازم نسميه باسم واضح يدل على محتواه.",
+        codeExample: 'let heroName = "Tariq";\nconsole.log(heroName);',
+      },
+      {
+        speaker: "student",
+        text: "تمام! يعني بدل ما أسمي المتغير x ومش هبقى فاكر هو بتاع إيه، أسميه اسم واضح زي playerName أو cityName وأطبعه.",
       },
     ],
-    'أنشئ متغيراً باسم playerName بقيمة "Omar" ثم اطبعه بـ console.log(playerName);.',
-    'let playerName = "Omar";\nconsole.log(playerName);',
+    'أنشئ متغيراً باسم playerName بقيمة "Salma" (مختلف عن مثال الشرح) ثم اطبعه بـ console.log(playerName);.',
+    'let playerName = "Salma";\nconsole.log(playerName);',
     (_, comp) =>
-      comp.includes('letplayername="Omar";') && comp.includes("console.log(playerName);")
-        ? { ok: true, out: "Omar" }
-        : { ok: false, hint: 'اكتب let playerName = "Omar"; متبوعاً بـ console.log(playerName);' },
+      comp.includes('letplayerName="Salma";') && comp.includes("console.log(playerName);")
+        ? { ok: true, out: "Salma" }
+        : {
+            ok: false,
+            hint: 'عرّف let playerName = "Salma"; ثم اطبعه بـ console.log(playerName);',
+          },
     [
       {
-        prompt: '1) اطبع "Welcome" باستخدام console.log.',
-        placeholder: 'console.log("Welcome");',
+        prompt: '1) اطبع رسالة ترحيب مختلفة: "Welcome Code" باستخدام console.log.',
+        placeholder: 'console.log("Welcome Code");',
         check: (c) =>
-          c.includes("console.log") && c.toLowerCase().includes("welcome") && c.endsWith(";")
-            ? { ok: true, out: "Welcome" }
-            : { ok: false, hint: 'استخدم console.log("Welcome");' },
+          c.includes("console.log") && c.includes("Welcome Code") && c.endsWith(";")
+            ? { ok: true, out: "Welcome Code" }
+            : { ok: false, hint: 'استخدم console.log("Welcome Code");' },
       },
       {
-        prompt: "2) عرّف متغيراً باسم coins بقيمة 20.",
-        placeholder: "let coins = 20;",
+        prompt: "2) عرّف متغيراً باسم coins بقيمة 25.",
+        placeholder: "let coins = 25;",
         check: (_, comp) =>
-          comp === "letcoins=20;"
-            ? { ok: true, out: "coins = 20" }
-            : { ok: false, hint: "اكتب: let coins = 20;" },
+          comp === "letcoins=25;"
+            ? { ok: true, out: "coins = 25" }
+            : { ok: false, hint: "اكتب: let coins = 25;" },
       },
       {
-        prompt: "3) زوّد المتغير coins بمقدار 5 ثم اطبعه.",
+        prompt: "3) كمل البناء: عرّف coins = 20، زوّده بمقدار 5، ثم اطبع coins.",
         placeholder: "let coins = 20;\ncoins = coins + 5;\nconsole.log(coins);",
         check: (_, comp) =>
           comp.includes("letcoins=20;") &&
@@ -286,34 +416,48 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "عرّف coins = 20 وزوّد 5 واطبع coins." },
       },
       {
-        prompt: '4) عرّف متغيراً باسم city بقيمة "Cairo".',
-        placeholder: 'let city = "Cairo";',
+        prompt: '4) عرّف متغيراً باسم city بقيمة "Alex".',
+        placeholder: 'let city = "Alex";',
         check: (_, comp) =>
-          comp === 'letcity="Cairo";'
-            ? { ok: true, out: "Cairo" }
-            : { ok: false, hint: 'اكتب: let city = "Cairo";' },
+          comp === 'letcity="Alex";'
+            ? { ok: true, out: "Alex" }
+            : { ok: false, hint: 'اكتب: let city = "Alex";' },
       },
       {
-        prompt: "5) اطبع ناتج ضرب 6 * 4.",
-        placeholder: "console.log(6 * 4);",
+        prompt: "5) اطبع ناتج ضرب 7 * 4.",
+        placeholder: "console.log(7 * 4);",
         check: (_, comp) =>
-          comp === "console.log(6*4);"
-            ? { ok: true, out: "24" }
-            : { ok: false, hint: "اكتب: console.log(6 * 4);" },
+          comp === "console.log(7*4);"
+            ? { ok: true, out: "28" }
+            : { ok: false, hint: "اكتب: console.log(7 * 4);" },
       },
     ]
   ),
 
-  // المستوى 2
+  // ==========================================
+  // المستوى 2: العمليات الحسابية وتحديث القيم
+  // ==========================================
   ...createStandardLevel(
     2,
     "المستوى 2",
-    "الجمع والطرح في التطبيقات",
+    "الجمع والطرح في محفظة اللاعب",
     [
       {
         speaker: "teacher",
-        text: "في أي متجر أو محفظة إلكترونية، بنحتاج نجمع الإضافات ونطرح المصروفات بدقة.",
-        codeExample: "let balance = 100;\nbalance = balance - 30;\nconsole.log(balance);",
+        text: "في المستوى الأول اتعلمنا نبدأ متغير ونزوّده؛ دلوقتي في المستوى التاني هنكمل بنفس الفكرة مع الجمع والطرح كأننا بندير محفظة نقود في لعبة.",
+      },
+      {
+        speaker: "student",
+        text: "تمام يا أستاذ ألفا! يعني لو معايا رصيد في المحفظة واشتريت حاجة، بطرح منها القيمة والرصيد بيتحدث؟",
+      },
+      {
+        speaker: "teacher",
+        text: "بالظبط! بنبدأ بالرصيد الأساسي ثم نطرح المصروف ثم نطبع الرصيد الجديد عشان نعرف اللي اتبقى.",
+        codeExample: "let balance = 120;\nbalance = balance - 45;\nconsole.log(balance);",
+      },
+      {
+        speaker: "student",
+        text: "فهمت الفكرة! هنبني الكود بنفس التسلسل بس بأرقام جديدة تناسب التحدي بتاعي.",
       },
     ],
     "عرّف balance = 100 ثم اطرح 30 ثم اطبع balance.",
@@ -324,26 +468,45 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes("console.log(balance);")
         ? { ok: true, out: "70" }
         : { ok: false, hint: "عرّف balance = 100 واطرح 30 واطبع balance." },
-    "الضرب والقسمة وحساب الإجمالي",
+    "الضرب والقسمة وحساب الإجمالي التراكمي",
     [
       {
+        speaker: "student",
+        text: "لو أنا بجهز طلبات لمتجر صغير وعندي عدد قطع وسعر كل قطعة، إزاي أطلع الإجمالي وبعدين أزوّد عليه شحن أو مكافأة؟",
+      },
+      {
         speaker: "teacher",
-        text: "لو اشتريت 4 قطع بسعر 15 لكل قطعة، بنحسب الإجمالي بالضرب ونطبعه.",
-        codeExample: "let total = 4 * 15;\nconsole.log(total);",
+        text: "هنا بنجمع بين الضرب والجمع في نفس الكود؛ الأول نحسب الإجمالي بالضرب، وبعدين نقدر نضيف قيمة إضافية ونطبع النتيجة النهائية.",
+        codeExample:
+          "let total = 3 * 20;\ntotal = total + 10;\nconsole.log(total);",
+      },
+      {
+        speaker: "student",
+        text: "جميل جداً! كده الكود بقى أعمق من مجرد رقم واحد، بقى يحسب خطوتين ورا بعض.",
       },
     ],
-    "احسب total = 4 * 15 واطبع total.",
-    "let total = 4 * 15;\nconsole.log(total);",
+    "احسب total = 4 * 15 ثم أضف 5 إلى total واطبع total.",
+    "let total = 4 * 15;\ntotal = total + 5;\nconsole.log(total);",
     (_, comp) =>
-      comp.includes("lettotal=4*15;") && comp.includes("console.log(total);")
-        ? { ok: true, out: "60" }
-        : { ok: false, hint: "اكتب let total = 4 * 15; ثم console.log(total);" },
-    "بناء برنامج حساب رصيد كامل",
+      comp.includes("lettotal=4*15;") &&
+      (comp.includes("total=total+5;") || comp.includes("total+=5;")) &&
+      comp.includes("console.log(total);")
+        ? { ok: true, out: "65" }
+        : {
+            ok: false,
+            hint: "احسب total = 4 * 15; ثم أضف 5 إلى total واطبع total.",
+          },
+    "بناء برنامج رصيد كامل بعمليات متعددة",
     [
       {
         speaker: "teacher",
-        text: "اجمع كل اللي اتعلمته في كود واحد يبدأ برصيد 50، يضيف 20، ويطبع النتيجة.",
-        codeExample: "let wallet = 50;\nwallet = wallet + 20;\nconsole.log(wallet);",
+        text: "دلوقتي نجمع كل اللي اتعلمناه في برنامج واحد: رصيد يبدأ بقيمة، يأخذ إضافة، ثم يُخصم منه مبلغ، وفي الآخر يُطبع الرصيد النهائي.",
+        codeExample:
+          "let wallet = 80;\nwallet = wallet + 20;\nwallet = wallet - 15;\nconsole.log(wallet);",
+      },
+      {
+        speaker: "student",
+        text: "تمام! أنا هعمل برنامج رصيد خاص بيا يبدأ بـ 50، يضيف 20، ويطبع النتيجة.",
       },
     ],
     "عرّف wallet = 50، أضف 20، ثم اطبع wallet.",
@@ -356,30 +519,30 @@ const ALL_LESSONS: Lesson[] = [
         : { ok: false, hint: "عرّف wallet = 50 وأضف 20 واطبع wallet." },
     [
       {
-        prompt: "1) اطبع ناتج 12 + 8.",
-        placeholder: "console.log(12 + 8);",
+        prompt: "1) اطبع ناتج 15 + 10.",
+        placeholder: "console.log(15 + 10);",
         check: (_, comp) =>
-          comp === "console.log(12+8);"
-            ? { ok: true, out: "20" }
-            : { ok: false, hint: "اكتب: console.log(12 + 8);" },
+          comp === "console.log(15+10);"
+            ? { ok: true, out: "25" }
+            : { ok: false, hint: "اكتب: console.log(15 + 10);" },
       },
       {
-        prompt: "2) عرّف price = 40 ثم اطرح 10 واطبع price.",
-        placeholder: "let price = 40;\nprice = price - 10;\nconsole.log(price);",
+        prompt: "2) عرّف price = 60 ثم اطرح 15 واطبع price.",
+        placeholder: "let price = 60;\nprice = price - 15;\nconsole.log(price);",
         check: (_, comp) =>
-          comp.includes("letprice=40;") &&
-          (comp.includes("price=price-10;") || comp.includes("price-=10;")) &&
+          comp.includes("letprice=60;") &&
+          (comp.includes("price=price-15;") || comp.includes("price-=15;")) &&
           comp.includes("console.log(price);")
-            ? { ok: true, out: "30" }
-            : { ok: false, hint: "عرّف price = 40 واطرح 10 واطبع price." },
+            ? { ok: true, out: "45" }
+            : { ok: false, hint: "عرّف price = 60 واطرح 15 واطبع price." },
       },
       {
-        prompt: "3) اطبع ناتج 20 / 4.",
-        placeholder: "console.log(20 / 4);",
+        prompt: "3) اطبع ناتج 24 / 6.",
+        placeholder: "console.log(24 / 6);",
         check: (_, comp) =>
-          comp === "console.log(20/4);"
-            ? { ok: true, out: "5" }
-            : { ok: false, hint: "اكتب: console.log(20 / 4);" },
+          comp === "console.log(24/6);"
+            ? { ok: true, out: "4" }
+            : { ok: false, hint: "اكتب: console.log(24 / 6);" },
       },
       {
         prompt: "4) عرّف points = 10 وأضف 15 ثم اطبع points.",
@@ -392,26 +555,41 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "عرّف points = 10 وأضف 15 واطبع points." },
       },
       {
-        prompt: "5) اطبع ناتج 3 * 7.",
-        placeholder: "console.log(3 * 7);",
+        prompt: "5) اطبع ناتج 5 * 6.",
+        placeholder: "console.log(5 * 6);",
         check: (_, comp) =>
-          comp === "console.log(3*7);"
-            ? { ok: true, out: "21" }
-            : { ok: false, hint: "اكتب: console.log(3 * 7);" },
+          comp === "console.log(5*6);"
+            ? { ok: true, out: "30" }
+            : { ok: false, hint: "اكتب: console.log(5 * 6);" },
       },
     ]
   ),
 
-  // المستوى 3
+  // ==========================================
+  // المستوى 3: اتخاذ القرار والشروط (if / else)
+  // ==========================================
   ...createStandardLevel(
     3,
     "المستوى 3",
-    "الشرط الأول مع if",
+    "الشرط الأول مع if وبناء قرار ذكي",
     [
       {
         speaker: "teacher",
-        text: 'الآن نجعل البرنامج يأخذ قراراً: إذا كانت الدرجة أكبر من أو تساوي 50 نطبع "Pass".',
-        codeExample: 'let score = 75;\nif (score >= 50) {\n  console.log("Pass");\n}',
+        text: "لحد دلوقتي الكود بينفذ سطر ورا سطر بدون تفكير؛ في المستوى التالت هنخلي البرنامج ياخد قرار بناءً على قيمة متغير زي النتيجة أو الدرجة.",
+      },
+      {
+        speaker: "student",
+        text: "يعني أقدر أقول له لو الدرجة عدّت حد معين يطبع رسالة نجاح؟",
+      },
+      {
+        speaker: "teacher",
+        text: "أيوه! بنستخدم if (الشرط) { الكود }؛ لو الشرط صحيح بيتنفذ اللي جوه القوسين، ولو مش صحيح بيتجاهله.",
+        codeExample:
+          'let score = 85;\nif (score >= 60) {\n  console.log("Success");\n}',
+      },
+      {
+        speaker: "student",
+        text: "تمام جداً! هجرب أعمل شرط مختلف بقيمة ورسالة مختلفة عن المثال.",
       },
     ],
     'عرّف score = 75 واكتب if (score >= 50) لطباعة "Pass".',
@@ -422,13 +600,21 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('console.log("Pass");')
         ? { ok: true, out: "Pass" }
         : { ok: false, hint: 'اكتب score = 75 وشرط if (score >= 50) يطبع "Pass".' },
-    "إضافة البديل مع else",
+    "إضافة البديل مع else وتوسيع القرار",
     [
       {
+        speaker: "student",
+        text: "طيب لو الدرجة أو الحرارة مش محققة الشرط، مش أحسن يكون في رد تاني بدل ما يسكت؟",
+      },
+      {
         speaker: "teacher",
-        text: "لو الشرط لم يتحقق، نستخدم else لتنفيذ أمر بديل واضح.",
+        text: "فكرة ممتازة! هنا بنضيف else بعد قوس if عشان نقول له: لو الشرط الأول متحققش، نفّذ البديل ده.",
         codeExample:
-          'let temp = 20;\nif (temp > 30) {\n  console.log("Hot");\n} else {\n  console.log("Normal");\n}',
+          'let temp = 35;\nif (temp > 30) {\n  console.log("Hot");\n} else {\n  console.log("Normal");\n}',
+      },
+      {
+        speaker: "student",
+        text: "تمام! كده البرنامج بقى ليه مسارين: مسار للشرط ومسار بديل مع else.",
       },
     ],
     'عرّف temp = 20 واكتب if (temp > 30) يطبع "Hot" و else يطبع "Normal".',
@@ -440,12 +626,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('console.log("Normal");')
         ? { ok: true, out: "Normal" }
         : { ok: false, hint: "أضف جملة if و else بشكل صحيح." },
-    "فحص صلاحية الدخول بشرط",
+    "فحص صلاحية الدخول مع تحديث حالة الحساب",
     [
       {
         speaker: "teacher",
-        text: "نستخدم الشروط للتحقق من عمر المستخدم قبل السماح بالدخول.",
-        codeExample: 'let age = 18;\nif (age >= 18) {\n  console.log("Allowed");\n}',
+        text: "نقدر ندمج المتغيرات والحسابات مع الشروط؛ مثلاً نتحقق من العمر أو الرصيد ونطبع حالة واضحة.",
+        codeExample:
+          'let age = 21;\nif (age >= 18) {\n  console.log("Member Ready");\n}',
+      },
+      {
+        speaker: "student",
+        text: "واضح! هنطبق فحص العمر أو الدخول برسالة مناسبة للمطلوب.",
       },
     ],
     'عرّف age = 18 ولو age >= 18 اطبع "Allowed".',
@@ -458,17 +649,17 @@ const ALL_LESSONS: Lesson[] = [
         : { ok: false, hint: 'عرّف age = 18 واكتب if (age >= 18) يطبع "Allowed".' },
     [
       {
-        prompt: '1) عرّف x = 10 ولو x > 5 اطبع "Big".',
-        placeholder: 'let x = 10;\nif (x > 5) {\n  console.log("Big");\n}',
+        prompt: '1) عرّف x = 12 ولو x > 5 اطبع "Big".',
+        placeholder: 'let x = 12;\nif (x > 5) {\n  console.log("Big");\n}',
         check: (_, comp) =>
-          comp.includes("letx=10;") && comp.includes("if(x>5)") && comp.includes('console.log("Big");')
+          comp.includes("letx=12;") && comp.includes("if(x>5)") && comp.includes('console.log("Big");')
             ? { ok: true, out: "Big" }
-            : { ok: false, hint: 'استخدم let x = 10; و if (x > 5) لطباعة "Big".' },
+            : { ok: false, hint: 'استخدم let x = 12; و if (x > 5) لطباعة "Big".' },
       },
       {
         prompt: '2) أضف else تطبع "Small" للكود السابق.',
         placeholder:
-          'let x = 10;\nif (x > 5) {\n  console.log("Big");\n} else {\n  console.log("Small");\n}',
+          'let x = 12;\nif (x > 5) {\n  console.log("Big");\n} else {\n  console.log("Small");\n}',
         check: (_, comp) =>
           comp.includes("if(x>5)") && comp.includes("else") && comp.includes('console.log("Small");')
             ? { ok: true, out: "Big" }
@@ -508,16 +699,31 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 4
+  // ==========================================
+  // المستوى 4: المقارنات والشروط المركبة
+  // ==========================================
   ...createStandardLevel(
     4,
     "المستوى 4",
-    "المساواة والاختلاف (=== و !==)",
+    "المساواة الدقيقة والاختلاف (=== و !==)",
     [
       {
         speaker: "teacher",
-        text: "نستخدم === للتحقق من التطابق التام بين قيمتين بأمان.",
-        codeExample: 'let role = "admin";\nif (role === "admin") {\n  console.log("Access Granted");\n}',
+        text: "في المستوى الرابع هنعمّق الشروط اللي خدناها في المستوى التالت؛ بدل ما نقارن بأكبر وأصغر بس، أحياناً نحتاج نتحقق من التطابق التام أو الاختلاف باستخدام === و !==.",
+      },
+      {
+        speaker: "student",
+        text: "ليه نستخدم === بدل == مثلاً؟ وهل بتفيد في فحص الصلاحيات أو الحالات؟",
+      },
+      {
+        speaker: "teacher",
+        text: "لأن === بتمنع اللخبطة بين القيم والأنواع وبتخلي المقارنة دقيقة ومضمونة، وده مهم جداً في فحص دور المستخدم أو حالة الطلب.",
+        codeExample:
+          'let role = "editor";\nif (role === "editor") {\n  console.log("Edit Allowed");\n}',
+      },
+      {
+        speaker: "student",
+        text: "تمام جداً! هجرب فحص التطابق التام بقيمة مختلفة عن المثال.",
       },
     ],
     'عرّف role = "admin" ولو role === "admin" اطبع "Access Granted".',
@@ -528,13 +734,21 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('console.log("Access Granted");')
         ? { ok: true, out: "Access Granted" }
         : { ok: false, hint: 'استخدم === مع "admin".' },
-    "الربط المنطقي (&&)",
+    "الربط المنطقي (&&) ودمج أكثر من شرط",
     [
       {
+        speaker: "student",
+        text: "يا أستاذ ألفا، في لعبة أو بوابة دخول أحياناً يكون في شرطين لازم يتنفذوا مع بعض مش شرط واحد؛ إزاي نربطهم؟",
+      },
+      {
         speaker: "teacher",
-        text: "العلامة && تعني (و): لازم الشرطان معاً يتحققوا.",
+        text: "نستخدم && (ومعناها «و»): الشرط الكلي مش بيتحقق إلا لما الطرف الأول والطرف الثاني يكونوا صح مع بعض.",
         codeExample:
-          'let hasTicket = true;\nlet hasId = true;\nif (hasTicket && hasId) {\n  console.log("Enter");\n}',
+          'let hasKey = true;\nlet hasPass = true;\nif (hasKey && hasPass) {\n  console.log("Door Open");\n}',
+      },
+      {
+        speaker: "student",
+        text: "حلو أوي! كده بنبني شرط مركب أقوى من شرط واحد.",
       },
     ],
     'عرّف hasTicket = true و hasId = true ولو (hasTicket && hasId) اطبع "Enter".',
@@ -546,12 +760,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('console.log("Enter");')
         ? { ok: true, out: "Enter" }
         : { ok: false, hint: "اكتب الشرط المركب باستخدام &&." },
-    "الربط المنطقي (||)",
+    "الربط المنطقي (||) مع بديل else",
     [
       {
         speaker: "teacher",
-        text: "العلامة || تعني (أو): يكفي تحقق شرط واحد على الأقل.",
-        codeExample: 'let isVip = true;\nif (isVip || false) {\n  console.log("Fast Track");\n}',
+        text: "أحياناً يكفي تحقق أي شرط من شرطين عشان نسمح أو ندي ميزة؛ هنا بنستخدم || (ومعناها «أو»)، وممكن نضيف else لأي حالة تانية.",
+        codeExample:
+          'let isVip = false;\nlet hasCoupon = true;\nif (isVip || hasCoupon) {\n  console.log("Discount Applied");\n} else {\n  console.log("Standard Price");\n}',
+      },
+      {
+        speaker: "student",
+        text: "عظيم! كده دمجنا && و || و else في نفس التفكير المنطقي.",
       },
     ],
     'عرّف isVip = true ولو (isVip || false) اطبع "Fast Track".',
@@ -616,16 +835,31 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 5
+  // ==========================================
+  // المستوى 5: المصفوفات وتخزين القوائم (Arrays)
+  // ==========================================
   ...createStandardLevel(
     5,
     "المستوى 5",
-    "إنشاء مصفوفة (Array)",
+    "إنشاء مصفوفة (Array) ومعرفة طولها",
     [
       {
         speaker: "teacher",
-        text: "المصفوفة [] بتخزن أكتر من عنصر في متغير واحد، زي قائمة منتجات أو مهام.",
-        codeExample: 'let fruits = ["Apple", "Banana"];\nconsole.log(fruits.length);',
+        text: "لو عندنا قائمة مهام أو سلة مشتريات فيها عناصر كتير، مش منطقي نعمل متغير لكل عنصر لوحده؛ المصفوفة [] بتجمعهم كلهم في قائمة واحدة مرتبة.",
+      },
+      {
+        speaker: "student",
+        text: "زي شنطة فيها كذا حاجة مرتبة؟ وإزاي أعرف عدد العناصر اللي جواها؟",
+      },
+      {
+        speaker: "teacher",
+        text: "بالظبط! وبنقدر نعرف عدد العناصر بـ .length ونطبعها بـ console.log().",
+        codeExample:
+          'let notes = ["Math", "Code", "Art"];\nconsole.log(notes.length);',
+      },
+      {
+        speaker: "student",
+        text: "تمام جداً! هعمل مصفوفة باسم مختلف وعناصر مختلفة وأطبع طولها.",
       },
     ],
     'أنشئ مصفوفة باسم items فيها ["Book", "Pen"] ثم اطبع items.length.',
@@ -634,12 +868,21 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('letitems=["Book","Pen"];') && comp.includes("console.log(items.length);")
         ? { ok: true, out: "2" }
         : { ok: false, hint: 'اكتب let items = ["Book", "Pen"]; ثم console.log(items.length);' },
-    "الوصول لعنصر بالمؤشر (Index)",
+    "الوصول لعنصر بالمؤشر (Index) وربطه بشرط",
     [
       {
+        speaker: "student",
+        text: "يا أستاذ ألفا، لما بكون عايز أول عنصر في المصفوفة بكتب [1] ولا في حاجة تانية؟",
+      },
+      {
         speaker: "teacher",
-        text: "العد في المصفوفات يبدأ من الصفر [0]، يعني أول عنصر هو index 0.",
-        codeExample: 'let colors = ["Red", "Blue"];\nconsole.log(colors[0]);',
+        text: "نقطة مهمة جداً! الترقيم في المصفوفات بيبدأ من 0؛ يعني [0] هو أول عنصر، و[1] هو تاني عنصر، وممكن نستخدمه جوه شرط أو طباعة.",
+        codeExample:
+          'let players = ["Ali", "Mona"];\nconsole.log(players[0]);',
+      },
+      {
+        speaker: "student",
+        text: "فهمت! الصفر هو البداية دايماً في المصفوفات.",
       },
     ],
     'عرّف colors = ["Red", "Blue"] واطبع أول عنصر colors[0].',
@@ -648,12 +891,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('letcolors=["Red","Blue"];') && comp.includes("console.log(colors[0]);")
         ? { ok: true, out: "Red" }
         : { ok: false, hint: "اطبع العنصر الأول باستخدام colors[0]." },
-    "إضافة عنصر للمصفوفة بـ push",
+    "إضافة عنصر للمصفوفة بـ push ومتابعة التغير",
     [
       {
         speaker: "teacher",
-        text: "بأمر push() بنضيف عنصر جديد في نهاية المصفوفة.",
-        codeExample: 'let list = ["A"];\nlist.push("B");\nconsole.log(list.length);',
+        text: "القائمة الحية بتتغير؛ لما نضيف عنصر جديد باستخدام .push() عدد العناصر بيزيد تلقائياً، وبنقدر نطبع الطول الجديد بعد الإضافة.",
+        codeExample:
+          'let cart = ["Milk"];\ncart.push("Bread");\nconsole.log(cart.length);',
+      },
+      {
+        speaker: "student",
+        text: "جميل! كده بنبني المصفوفة الأول، نضيف عليها، وبعدين نطبع النتيجة بعد التحديث.",
       },
     ],
     'عرّف list = ["A"] ثم أضف "B" بـ push واطبع list.length.',
@@ -682,12 +930,12 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "اطبع nums.length." },
       },
       {
-        prompt: "3) أضف 4 للمصفوفة nums باستخدام push.",
+        prompt: "3) أضف 4 للمصفوفة nums باستخدام push واطبع nums.length.",
         placeholder: "let nums = [1, 2, 3];\nnums.push(4);\nconsole.log(nums.length);",
         check: (_, comp) =>
           comp.includes("nums.push(4);") && comp.includes("console.log(nums.length);")
             ? { ok: true, out: "4" }
-            : { ok: false, hint: "استخدم nums.push(4);." },
+            : { ok: false, hint: "استخدم nums.push(4); ثم اطبع nums.length." },
       },
       {
         prompt: '4) عرّف cities = ["Cairo", "Alex"] واطبع cities[0].',
@@ -709,7 +957,9 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 6
+  // ==========================================
+  // المستوى 6: التكرار والحلقات (Loops)
+  // ==========================================
   ...createStandardLevel(
     6,
     "المستوى 6",
@@ -717,8 +967,20 @@ const ALL_LESSONS: Lesson[] = [
     [
       {
         speaker: "teacher",
-        text: "بدل ما نكرر الكود يدوياً، حلقة for بتنفذ الأمر تلقائياً حسب العدد اللي بنحدده.",
-        codeExample: "for (let i = 1; i <= 3; i++) {\n  console.log(i);\n}",
+        text: "تخيل لو عايز تطبع رسالة أو عدّاد 20 مرة؛ كتابة الأمر 20 سطر متعبة ومليانة أخطاء. حلقة for بتخلينا نحدد بداية ونهاية وزيادة والكمبيوتر يكرر الشغل بدقة.",
+      },
+      {
+        speaker: "student",
+        text: "يعني في أجزاء الحلقة بنقول له ابدأ من كام، واستمر لحد إمتى، وزوّد العداد إزاي؟",
+      },
+      {
+        speaker: "teacher",
+        text: "بالظبط! ده جوهر حلقة for.",
+        codeExample: "for (let i = 1; i <= 4; i++) {\n  console.log(i);\n}",
+      },
+      {
+        speaker: "student",
+        text: "واضح جداً! هكتب حلقة for تطبع العداد حسب المطلوب في التحدي.",
       },
     ],
     "اكتب حلقة for تطبع i من 1 إلى 3.",
@@ -727,13 +989,21 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes("for(") && comp.includes("console.log(i);")
         ? { ok: true, out: "1, 2, 3" }
         : { ok: false, hint: "اكتب حلقة for تطبع i بداخلها." },
-    "تجميع القيم داخل حلقة",
+    "تجميع القيم داخل حلقة (بناء تراكمي)",
     [
       {
+        speaker: "student",
+        text: "فاكر لما كنا بنجمع أرقام في متغير سطر ورا سطر؟ نقدر نعمل ده تلقائياً جوه حلقة التكرار؟",
+      },
+      {
         speaker: "teacher",
-        text: "نقدر نجمع أرقام جوه متغير sum أثناء دوران الحلقة.",
+        text: "أكيد! ده بناء تراكمي مثالي: نعرّف متغير للمجموع بره الحلقة مثلاً 0، وجوه كل لفة نضيف عليه قيمة i، وبعد ما الحلقة تخلص نطبع المجموع الكلي.",
         codeExample:
-          "let sum = 0;\nfor (let i = 1; i <= 3; i++) {\n  sum = sum + i;\n}\nconsole.log(sum);",
+          "let sum = 0;\nfor (let i = 1; i <= 4; i++) {\n  sum = sum + i;\n}\nconsole.log(sum);",
+      },
+      {
+        speaker: "student",
+        text: "جميل جداً! كده الحلقة بتجمع وتراكم النتيجة والطباعة بتيجي بعد انتهاء الدوران.",
       },
     ],
     "عرّف sum = 0 واجمع i من 1 إلى 3 ثم اطبع sum.",
@@ -742,13 +1012,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes("letsum=0;") && comp.includes("for(") && comp.includes("console.log(sum);")
         ? { ok: true, out: "6" }
         : { ok: false, hint: "عرّف sum = 0 واستخدم for ثم اطبع sum." },
-    "المرور على عناصر مصفوفة",
+    "المرور على عناصر مصفوفة داخل حلقة",
     [
       {
         speaker: "teacher",
-        text: "الدمج بين المصفوفات وحلقات التكرار بيخلينا نتعامل مع مئات العناصر بسهولة.",
+        text: "الآن ندمج المستوى الخامس مع السادس: عندنا مصفوفة فيها عناصر، وبنمر عليها كلها في حلقة for من 0 لحد .length عشان نطبع كل عنصر بـ [i].",
         codeExample:
-          'let tasks = ["Code", "Test"];\nfor (let i = 0; i < tasks.length; i++) {\n  console.log(tasks[i]);\n}',
+          'let levels = ["L1", "L2"];\nfor (let i = 0; i < levels.length; i++) {\n  console.log(levels[i]);\n}',
+      },
+      {
+        speaker: "student",
+        text: "رائع! كده المصفوفة والحلقة بقوا يشتغلوا مع بعض كفريق واحد.",
       },
     ],
     'عرّف tasks = ["Code", "Test"] واطبع عناصرها في حلقة.',
@@ -769,7 +1043,7 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "اكتب حلقة for تطبع i." },
       },
       {
-        prompt: "2) عرّف total = 0 واطبع total بعد حلقة بسيطة.",
+        prompt: "2) عرّف total = 0 واجمع i من 1 إلى 2 ثم اطبع total.",
         placeholder:
           "let total = 0;\nfor (let i = 1; i <= 2; i++) {\n  total += i;\n}\nconsole.log(total);",
         check: (_, comp) =>
@@ -804,7 +1078,9 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 7
+  // ==========================================
+  // المستوى 7: الدوال وإعادة الاستخدام (Functions)
+  // ==========================================
   ...createStandardLevel(
     7,
     "المستوى 7",
@@ -812,8 +1088,20 @@ const ALL_LESSONS: Lesson[] = [
     [
       {
         speaker: "teacher",
-        text: "الدالة عبارة عن كتلة كود جاهزة بننادي عليها وقت ما نحتاجها بدل ما نكررها.",
-        codeExample: 'function sayHi() {\n  console.log("Hi!");\n}\nsayHi();',
+        text: "تخيل عندك وصفة أو أداة بتستخدمها كتير في مشروعك؛ بدل ما تكتب خطواتها كل مرة، بنحطها جوه دالة (function) وننادي عليها وقت ما نحب.",
+      },
+      {
+        speaker: "student",
+        text: "يعني لو عرّفت الدالة بس من غير ما أنادي عليها، هل هتشتغل لوحدها؟",
+      },
+      {
+        speaker: "teacher",
+        text: "لأ! تعريف الدالة بيجهزها، ولازم نستدعيها باسمها وقوسين () عشان تتنفذ.",
+        codeExample: 'function welcomeUser() {\n  console.log("Welcome!");\n}\nwelcomeUser();',
+      },
+      {
+        speaker: "student",
+        text: "ممتاز! هعرّف دالة باسم المطلوب وأستدعيها بنفسي.",
       },
     ],
     'أنشئ دالة باسم sayHi تطبع "Hi!" ثم استدعها.',
@@ -827,9 +1115,18 @@ const ALL_LESSONS: Lesson[] = [
     "إرسال مدخلات للدالة (Parameters)",
     [
       {
+        speaker: "student",
+        text: "طيب لو عايز الدالة متعملش نفس الرقم كل مرة، وتاخد رقم مختلف كل ما أنادي عليها؟",
+      },
+      {
         speaker: "teacher",
-        text: "نقدر نبعت قيمة للدالة جوه الأقواس عشان تتعامل معاها.",
-        codeExample: "function doubleNum(n) {\n  console.log(n * 2);\n}\ndoubleNum(6);",
+        text: "هنا بنحط معامل (Parameter) جوه قوس الدالة زي (n)، ولما نستدعيها بنبعت لها القيمة اللي عايزينها تحسب عليها.",
+        codeExample:
+          "function tripleNum(n) {\n  console.log(n * 3);\n}\ntripleNum(4);",
+      },
+      {
+        speaker: "student",
+        text: "جميل جداً! كده الدالة بقت مرنة وتقدر تشتغل على أي رقم نبعتهولها.",
       },
     ],
     "عرّف دالة doubleNum(n) تطبع n * 2 واستدعها بالقيمة 6.",
@@ -840,12 +1137,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes("doubleNum(6);")
         ? { ok: true, out: "12" }
         : { ok: false, hint: "عرّف doubleNum(n) واستدعها بـ doubleNum(6);" },
-    "إرجاع قيمة من الدالة (return)",
+    "إرجاع قيمة من الدالة (return) واستخدامها",
     [
       {
         speaker: "teacher",
-        text: "كلمة return بتخلي الدالة ترجع نتيجة نقدر نطبعها أو نخزنها.",
-        codeExample: "function add(a, b) {\n  return a + b;\n}\nconsole.log(add(3, 4));",
+        text: "أحياناً نحتاج الدالة ترجع الناتج لبره عشان نطبعه أو نستخدمه في مكان تاني؛ هنا نستخدم كلمة return.",
+        codeExample:
+          "function multiply(a, b) {\n  return a * b;\n}\nconsole.log(multiply(3, 5));",
+      },
+      {
+        speaker: "student",
+        text: "فهمت! return بترجع النتيجة من جوه الدالة، وبعدين بنطبعها بـ console.log().",
       },
     ],
     "عرّف دالة add(a, b) ترجع a + b واطبع add(3, 4).",
@@ -866,7 +1168,7 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "عرّف greet() واستدعها." },
       },
       {
-        prompt: "2) عرّف دالة square(x) ترجع x * x.",
+        prompt: "2) عرّف دالة square(x) ترجع x * x واطبع square(4).",
         placeholder: "function square(x) {\n  return x * x;\n}\nconsole.log(square(4));",
         check: (_, comp) =>
           comp.includes("functionsquare(x)") && comp.includes("returnx*x;")
@@ -882,7 +1184,7 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "استدعِ square(5) داخل console.log." },
       },
       {
-        prompt: "4) عرّف دالة sumTwo(a, b) ترجع a + b.",
+        prompt: "4) عرّف دالة sumTwo(a, b) ترجع a + b واطبع sumTwo(2, 8).",
         placeholder: "function sumTwo(a, b) {\n  return a + b;\n}\nconsole.log(sumTwo(2, 8));",
         check: (_, comp) =>
           comp.includes("functionsumTwo(a,b)") && comp.includes("returna+b;")
@@ -890,7 +1192,7 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: "عرّف sumTwo(a, b) مع return a + b." },
       },
       {
-        prompt: '5) اطبع "Done" من دالة finish().',
+        prompt: '5) اطبع "Done" من دالة finish() واستدعها.',
         placeholder: 'function finish() {\n  console.log("Done");\n}\nfinish();',
         check: (_, comp) =>
           comp.includes("functionfinish()") && comp.includes("finish();")
@@ -900,16 +1202,31 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 8
+  // ==========================================
+  // المستوى 8: الكائنات والبيانات المنظمة (Objects)
+  // ==========================================
   ...createStandardLevel(
     8,
     "المستوى 8",
-    "إنشاء كائن (Object)",
+    "إنشاء كائن (Object) والوصول لخصائصه",
     [
       {
         speaker: "teacher",
-        text: "الكائن {} بيجمع خصائص حاجة واحدة مع بعض؛ مثلاً بيانات طالب أو منتج.",
-        codeExample: 'const student = { name: "Sara", level: 8 };\nconsole.log(student.name);',
+        text: "لما يكون عندنا بيانات مرتبطة بحاجة واحدة—زي اسم مستخدم، عمره، أو بيانات منتج—الكائن {} بيجمعهم في شكل (خاصية: قيمة) عشان نرجعلهم بنقطة (.).",
+      },
+      {
+        speaker: "student",
+        text: "يعني بدل ما أعمل متغيرات متفرقة، أجمع خصائص الحاجة دي في كائن واحد وأقرأ الخاصية اللي عايزها؟",
+      },
+      {
+        speaker: "teacher",
+        text: "بالظبط! ده بينظّم البيانات جداً في أي تطبيق أو موقع.",
+        codeExample:
+          'const member = { name: "Laila", points: 90 };\nconsole.log(member.name);',
+      },
+      {
+        speaker: "student",
+        text: "واضح! هعرّف كائن باسم المطلوب وأطبع الخاصية المطلوبة منه.",
       },
     ],
     'عرّف كائناً باسم user به name: "Nour" واطبع user.name.',
@@ -918,12 +1235,21 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('user={name:"Nour"}') && comp.includes("console.log(user.name);")
         ? { ok: true, out: "Nour" }
         : { ok: false, hint: 'اكتب const user = { name: "Nour" }; واطبع user.name.' },
-    "تحديث خاصية داخل كائن",
+    "تحديث خاصية داخل كائن (بناء وتعديل)",
     [
       {
+        speaker: "student",
+        text: "طيب لو سعر منتج أو عدد صفحات كتاب اتغير بعد ما عرّفنا الكائن، نعدّله إزاي؟",
+      },
+      {
         speaker: "teacher",
-        text: "نقدر نعدّل قيمة أي خاصية داخل الكائن بسهولة.",
-        codeExample: "const item = { price: 100 };\nitem.price = 120;\nconsole.log(item.price);",
+        text: "بنوصل للخاصية بالنقطة ونعطيها القيمة الجديدة؛ مثلاً item.price = 120; وبعدين نطبعها عشان نتأكد من التحديث.",
+        codeExample:
+          "const item = { price: 100 };\nitem.price = 120;\nconsole.log(item.price);",
+      },
+      {
+        speaker: "student",
+        text: "تمام! كده رجعنا لفكرة تحديث القيم بس جوه كائن منظم.",
       },
     ],
     "عرّف كائناً product به price: 50 ثم اجعله 75 واطبع product.price.",
@@ -934,12 +1260,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes("console.log(product.price);")
         ? { ok: true, out: "75" }
         : { ok: false, hint: "حدّث product.price = 75 واطبعه." },
-    "إضافة خاصية جديدة للكائن",
+    "إضافة خاصية جديدة للكائن وقراءتها",
     [
       {
         speaker: "teacher",
-        text: "نقدر نضيف خاصية جديدة لأي كائن في أي وقت.",
-        codeExample: 'const app = { name: "CODIO" };\napp.version = "1.0";\nconsole.log(app.version);',
+        text: "الكائنات مرنة؛ نقدر نبدأ بكائن بسيط ثم نضيف له خاصية جديدة ونطبع قيمتها للتحقق.",
+        codeExample:
+          'const app = { name: "CODIO" };\napp.active = true;\nconsole.log(app.active);',
+      },
+      {
+        speaker: "student",
+        text: "ممتاز! هكتب الكائن وأطبع الخاصية المطلوبة بوضوح.",
       },
     ],
     "أضف خاصية active = true للكائن box واطبع box.active.",
@@ -992,7 +1323,9 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 9
+  // ==========================================
+  // المستوى 9: بناء صفحات الويب وعناصرها
+  // ==========================================
   ...createStandardLevel(
     9,
     "المستوى 9",
@@ -1000,8 +1333,20 @@ const ALL_LESSONS: Lesson[] = [
     [
       {
         speaker: "teacher",
-        text: "الآن نبدأ نربط البرمجة ببناء صفحات الويب؛ العناوين الكبيرة تكتب داخل <h1> والفقرات داخل <p>.",
-        codeExample: 'console.log("<h1>متجر البرمجة</h1>");',
+        text: "الآن ننتقل لمرحلة مهمة جداً: إزاي البرمجة بتبني صفحات ويب حقيقية! في الويب بنستخدم وسوم مثل <h1> للعناوين الكبيرة و<p> للفقرات النصية.",
+      },
+      {
+        speaker: "student",
+        text: "يعني الكود اللي كنت بطبعه قبل كده يقدر يولّد عناصر صفحة ويب زي العناوين والنصوص؟",
+      },
+      {
+        speaker: "teacher",
+        text: "أيوه! لأن المتصفح بيفهم وسوم الويب ويحوّلها لعناصر مرئية على الشاشة.",
+        codeExample: 'console.log("<h1>منصة التعلم</h1>");',
+      },
+      {
+        speaker: "student",
+        text: "تمام! هكتب وسم العنوان المطلوب للتحدي بتاعي بنفسي.",
       },
     ],
     'اطبع كود عنوان الصفحة: "<h1>My Store</h1>".',
@@ -1010,12 +1355,20 @@ const ALL_LESSONS: Lesson[] = [
       c.includes("<h1>") && c.includes("</h1>") && c.endsWith(";")
         ? { ok: true, out: "<h1>My Store</h1>" }
         : { ok: false, hint: 'اكتب console.log("<h1>My Store</h1>");' },
-    "بناء الأزرار والروابط التفاعلية",
+    "بناء الأزرار والتفاعل في صفحة الويب",
     [
       {
+        speaker: "student",
+        text: "الصفحة مش عنوان بس؛ المستخدم بيحتاج زر يضغط عليه مثلاً للشراء أو البدء؛ بنكتبه إزاي؟",
+      },
+      {
         speaker: "teacher",
-        text: "الأزرار والنماذج هي اللي بتخلي المستخدم يتفاعل مع الموقع أو المنصة.",
+        text: "بنستخدم وسم <button> ونحط جواه نص الزر، وبعدين نقدر نطبعه أو ندمجه مع باقي عناصر الواجهة.",
         codeExample: 'console.log("<button>ابدأ الآن</button>");',
+      },
+      {
+        speaker: "student",
+        text: "واضح جداً! هطبع الزر المطلوب للتحدي ده.",
       },
     ],
     'اطبع كود زر: "<button>Buy Now</button>".',
@@ -1024,12 +1377,17 @@ const ALL_LESSONS: Lesson[] = [
       c.includes("<button>") && c.includes("</button>") && c.endsWith(";")
         ? { ok: true, out: "<button>Buy Now</button>" }
         : { ok: false, hint: 'اكتب console.log("<button>Buy Now</button>");' },
-    "تجميع بطاقة منتج أو قسم موقع",
+    "دمج المتغيرات مع عناصر الويب (بناء ديناميكي)",
     [
       {
         speaker: "teacher",
-        text: "تقدر تجمع المتغير مع عنصر الويب عشان تبني أجزاء صفحة ديناميكية.",
-        codeExample: 'let title = "Course";\nconsole.log("<h2>" + title + "</h2>");',
+        text: "هنا نجمع المتغيرات اللي اتعلمناها في المستوى الأول مع وسوم الويب؛ بدل ما نكتب العنوان ثابت، نخليه يقرأ من متغير ويدمج مع الوسم بعلامة +.",
+        codeExample:
+          'let courseName = "JavaScript";\nconsole.log("<h2>" + courseName + "</h2>");',
+      },
+      {
+        speaker: "student",
+        text: "فكرة رائعة! كده لو غيّرنا قيمة المتغير، العنوان في الصفحة هيتغير معاه تلقائياً.",
       },
     ],
     'عرّف title = "App" واطبع "<h2>" + title + "</h2>".',
@@ -1082,17 +1440,31 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 10
+  // ==========================================
+  // المستوى 10: ربط المنطق بالواجهة وبناء الأنظمة
+  // ==========================================
   ...createStandardLevel(
     10,
     "المستوى 10",
-    "منطق السلة وحساب الإجمالي",
+    "منطق السلة وحساب الإجمالي التراكمي",
     [
       {
         speaker: "teacher",
-        text: "في أي موقع أو منصة، بنحتاج نجمع أسعار العناصر ونطبق شرط لو الإجمالي تجاوز حداً معيناً.",
+        text: "في المستوى العاشر بنجمع كل اللي اتعلمناه عشان نبني منطق أنظمة حقيقية؛ مثلاً في سلة شراء عندنا مصفوفة أسعار وبنحسب مجموعها ونطبعه.",
+      },
+      {
+        speaker: "student",
+        text: "يعني بنستخدم المصفوفة من المستوى الخامس مع الحساب والطباعة من الأول والتاني؟",
+      },
+      {
+        speaker: "teacher",
+        text: "بالظبط! ده البناء التراكمي اللي كنا بنتكلم عنه: كل مهارة قديمة بتخدم النظام الجديد.",
         codeExample:
-          'let cart = [100, 200];\nlet total = cart[0] + cart[1];\nconsole.log(total);',
+          "let prices = [120, 80];\nlet total = prices[0] + prices[1];\nconsole.log(total);",
+      },
+      {
+        speaker: "student",
+        text: "جميل جداً! هحسب مجموع السلة حسب أرقام التحدي وأطبعه.",
       },
     ],
     "عرّف cart = [100, 200] واحسب total = cart[0] + cart[1] واطبعه.",
@@ -1103,13 +1475,21 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes("console.log(total);")
         ? { ok: true, out: "300" }
         : { ok: false, hint: "اجمع cart[0] + cart[1] داخل total واطبعه." },
-    "التحقق من حالة الطلب أو المستخدم",
+    "التحقق من حالة الطلب أو الدفع بمنطق واضح",
     [
       {
+        speaker: "student",
+        text: "بعد حساب السلة، النظام محتاج يقرر هل الطلب اتأكد ولا لسه؛ ده بيتم بالشروط اللي خدناها؟",
+      },
+      {
         speaker: "teacher",
-        text: "نربط الشروط بالبيانات عشان نعرض رسالة واضحة للمستخدم.",
+        text: "أكيد! بنفحص حالة الدفع أو التأكيد داخل if ونطبع رسالة واضحة للنظام والمستخدم.",
         codeExample:
-          'let paid = true;\nif (paid) {\n  console.log("Order Confirmed");\n}',
+          'let confirmed = true;\nif (confirmed) {\n  console.log("Payment Verified");\n}',
+      },
+      {
+        speaker: "student",
+        text: "واضح جداً! هكتب الشرط المطلوب للتأكد من حالة الطلب.",
       },
     ],
     'عرّف paid = true ولو paid اطبع "Order Confirmed".',
@@ -1120,13 +1500,17 @@ const ALL_LESSONS: Lesson[] = [
       comp.includes('console.log("Order Confirmed");')
         ? { ok: true, out: "Order Confirmed" }
         : { ok: false, hint: 'اكتب شرط if (paid) يطبع "Order Confirmed".' },
-    "توليد مخرجات نظام متكامل",
+    "تجميع دالة وشرط لبناء نظام متكامل",
     [
       {
         speaker: "teacher",
-        text: "نجمع دالة مع شرط لإنشاء نظام تقييم أو خصم جاهز للاستخدام.",
+        text: "هنا نجمع الدوال (المستوى السابع) مع الشروط (المستوى التالت): دالة بتستقبل قيمة، تختبرها بشرط، وترجع النتيجة، وبنطبع استدعاء الدالة.",
         codeExample:
-          'function checkScore(s) {\n  if (s >= 60) return "Passed";\n  return "Retry";\n}\nconsole.log(checkScore(80));',
+          'function checkPass(m) {\n  if (m >= 50) return "Passed";\n  return "Retry";\n}\nconsole.log(checkPass(75));',
+      },
+      {
+        speaker: "student",
+        text: "رائع! كده الكود بقى منظم وقابل لإعادة الاستخدام وبياخد قرار منطقي.",
       },
     ],
     "عرّف دالة checkScore(s) ترجع s >= 60 واطبع نتيجتها مع 80.",
@@ -1155,7 +1539,7 @@ const ALL_LESSONS: Lesson[] = [
             : { ok: false, hint: 'اطبع "Live" عند تحقق active.' },
       },
       {
-        prompt: "3) عرّف دالة calc(x) ترجع x * 3.",
+        prompt: "3) عرّف دالة calc(x) ترجع x * 3 واطبع calc(4).",
         placeholder: "function calc(x) {\n  return x * 3;\n}\nconsole.log(calc(4));",
         check: (_, comp) =>
           comp.includes("functioncalc(x)") && comp.includes("returnx*3;")
@@ -1181,7 +1565,9 @@ const ALL_LESSONS: Lesson[] = [
     ]
   ),
 
-  // المستوى 11: مشروع التخرج الكامل لكل طالب
+  // ==========================================
+  // المستوى 11: مشروع التخرج الكامل للطالب
+  // ==========================================
   {
     id: "l11-capstone",
     levelId: 11,
@@ -1194,13 +1580,13 @@ const ALL_LESSONS: Lesson[] = [
         dialogue: [
           {
             speaker: "teacher",
-            text: "وصلت للمستوى الأخير: مشروع التخرج! هنا أنت القائد؛ اكتب كوداً كاملاً لمشروع أو صفحة أو نظام من اختيارك يجمع المتغيرات والشروط والدوال أو عناصر الويب، وشغّله لتثبت قدرتك على البناء الكامل.",
+            text: "مبروك وصولك للمستوى 11: مشروع التخرج! هنا أنت القائد والمعماري؛ اجمع كل المهارات اللي اتعلمتها من أول المستوى الأول لحد العاشر في كود مشروع أو نظام أو صفحة من اختيارك، وشغّله لتثبت قدرتك على البناء الكامل.",
             codeExample:
               'const siteName = "CODIO Project";\nlet visitors = 120;\nfunction summary() {\n  return siteName + " - Visitors: " + visitors;\n}\nconsole.log(summary());',
           },
           {
             speaker: "student",
-            text: "جاهز! هكتب كود متكامل يخص مشروعي وأختبر نتيجته وأحفظه في حسابي.",
+            text: "جاهز يا أستاذ ألفا! هكتب كود مشروع متكامل بنفسي وأختبر نتيجته وأحفظه في حسابي.",
           },
         ],
         taskPrompt:
@@ -1209,27 +1595,53 @@ const ALL_LESSONS: Lesson[] = [
           'const projectTitle = "Smart Store";\nlet itemsCount = 3;\nconsole.log(projectTitle + " | Items: " + itemsCount);',
         placeholder: "اكتب كود مشروعك الكامل هنا...",
         validate: (raw) => {
+          const execRes = executeUserJs(raw);
           const code = normalizeCode(raw);
           const lines = code
             .split("\n")
             .map((l) => l.trim())
             .filter(Boolean);
+
+          if (execRes.runtimeError) {
+            return {
+              isValid: false,
+              errorHint: `سبب الخطأ: ${execRes.runtimeError}. طريقة الإصلاح: راجع كتابة المتغيرات والأقواس وعلامات التنصيص ثم أعد التشغيل.`,
+              output: execRes.logs.join("\n") || `Error: ${execRes.runtimeError}`,
+            };
+          }
+
           if (lines.length < 2 || !code.includes("console.log")) {
             return {
               isValid: false,
               errorHint:
-                "اكتب مشروعاً متكاملاً من سطرين على الأقل يتضمن تعريف بيانات وطباعة النتيجة عبر console.log().",
+                "سبب الخطأ: اكتب مشروعاً متكاملاً من سطرين على الأقل يتضمن تعريف بيانات وطباعة النتيجة عبر console.log().",
+              output:
+                execRes.logs.join("\n") ||
+                "أضف سطرين على الأقل مع console.log() لعرض مخرجات مشروعك.",
             };
           }
+
           return {
             isValid: true,
-            output: "تم تشغيل مشروع التخرج وحفظه في ملفك الشخصي بنجاح!",
+            output:
+              execRes.logs.join("\n") ||
+              "تم تشغيل مشروع التخرج وحفظه في ملفك الشخصي بنجاح!",
           };
         },
       },
     ],
   },
 ];
+
+function isLessonUnlockedInLevel(
+  levelLessons: Lesson[],
+  lessonIndex: number,
+  completedLessons: string[]
+): boolean {
+  if (lessonIndex <= 0) return true;
+  const previousLesson = levelLessons[lessonIndex - 1];
+  return completedLessons.includes(previousLesson.id);
+}
 
 export default function CodioPlatform() {
   const [student, setStudent] = useState<StudentProfile | null>(null);
@@ -1240,6 +1652,8 @@ export default function CodioPlatform() {
   const [regPassword, setRegPassword] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState("");
+  const [syncNotice, setSyncNotice] = useState("");
+  const [showVisionModal, setShowVisionModal] = useState(false);
 
   const [view, setView] = useState<"MAP" | "LESSON">("MAP");
   const [selectedLevel, setSelectedLevel] = useState<number>(1);
@@ -1270,22 +1684,34 @@ export default function CodioPlatform() {
       setAuthError("من فضلك اكتب كلمة المرور الخاصة بك.");
       return;
     }
-    setAuthLoading(true);
-    const { data, error } = await getSupabase()!
-      .from("qureo_students")
-      .select("*")
-      .eq("password", loginPassword.trim())
-      .limit(1)
-      .single();
 
-    setAuthLoading(false);
-    if (error || !data) {
-      setAuthError("كلمة المرور غير صحيحة أو غير مسجلة.");
+    const sb = getSupabase();
+    if (!sb) {
+      setAuthError("إعدادات قاعدة البيانات غير متاحة حالياً.");
       return;
     }
-    const profile = data as StudentProfile;
-    setStudent(profile);
-    setSelectedLevel(Math.min(profile.current_level || 1, LEVELS_INFO.length));
+
+    setAuthLoading(true);
+    try {
+      const { data, error } = await sb
+        .from("qureo_students")
+        .select("*")
+        .eq("password", loginPassword.trim())
+        .limit(1)
+        .single();
+
+      setAuthLoading(false);
+      if (error || !data) {
+        setAuthError("كلمة المرور غير صحيحة أو غير مسجلة.");
+        return;
+      }
+      const profile = data as StudentProfile;
+      setStudent(profile);
+      setSelectedLevel(Math.min(profile.current_level || 1, LEVELS_INFO.length));
+    } catch {
+      setAuthLoading(false);
+      setAuthError("تعذر الاتصال بقاعدة البيانات حالياً، تحقق من الاتصال وحاول مرة أخرى.");
+    }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -1295,42 +1721,53 @@ export default function CodioPlatform() {
       setAuthError("يرجى إدخال الاسم والعمر وكلمة المرور.");
       return;
     }
+
+    const sb = getSupabase();
+    if (!sb) {
+      setAuthError("إعدادات قاعدة البيانات غير متاحة حالياً.");
+      return;
+    }
+
     setAuthLoading(true);
+    try {
+      const { data: existing } = await sb
+        .from("qureo_students")
+        .select("id")
+        .eq("password", regPassword.trim());
 
-    const { data: existing } = await getSupabase()!
-      .from("qureo_students")
-      .select("id")
-      .eq("password", regPassword.trim());
+      if (existing && existing.length > 0) {
+        setAuthLoading(false);
+        setAuthError("كلمة المرور مستخدمة بالفعل، اختر كلمة مرور أخرى.");
+        return;
+      }
 
-    if (existing && existing.length > 0) {
+      const { data, error } = await sb
+        .from("qureo_students")
+        .insert([
+          {
+            student_name: regName.trim(),
+            age: parseInt(regAge, 10),
+            password: regPassword.trim(),
+            current_level: 1,
+            completed_lessons: [],
+            level_grades: {},
+            capstone_project: "",
+          },
+        ])
+        .select()
+        .single();
+
       setAuthLoading(false);
-      setAuthError("كلمة المرور مستخدمة بالفعل، اختر كلمة مرور أخرى.");
-      return;
+      if (error || !data) {
+        setAuthError("تعذر حفظ الحساب. راجع إعدادات جدول qureo_students.");
+        return;
+      }
+      setStudent(data as StudentProfile);
+      setSelectedLevel(1);
+    } catch {
+      setAuthLoading(false);
+      setAuthError("تعذر الاتصال بقاعدة البيانات حالياً، تحقق من الاتصال وحاول مرة أخرى.");
     }
-
-    const { data, error } = await getSupabase()!
-      .from("qureo_students")
-      .insert([
-        {
-          student_name: regName.trim(),
-          age: parseInt(regAge, 10),
-          password: regPassword.trim(),
-          current_level: 1,
-          completed_lessons: [],
-          level_grades: {},
-          capstone_project: "",
-        },
-      ])
-      .select()
-      .single();
-
-    setAuthLoading(false);
-    if (error || !data) {
-      setAuthError("تعذر حفظ الحساب. راجع إعدادات جدول qureo_students.");
-      return;
-    }
-    setStudent(data as StudentProfile);
-    setSelectedLevel(1);
   };
 
   const syncStudentProgress = async (
@@ -1351,15 +1788,31 @@ export default function CodioPlatform() {
     };
     setStudent(updatedProfile);
 
-    await getSupabase()!
-      .from("qureo_students")
-      .update({
-        completed_lessons: updatedCompleted,
-        current_level: updatedLevel,
-        level_grades: updatedGrades,
-        capstone_project: capstoneVal,
-      })
-      .eq("id", student.id);
+    const sb = getSupabase();
+    if (!sb) {
+      setSyncNotice("تم حفظ التقدّم محلياً في الجلسة الحالية.");
+      return;
+    }
+
+    try {
+      const { error } = await sb
+        .from("qureo_students")
+        .update({
+          completed_lessons: updatedCompleted,
+          current_level: updatedLevel,
+          level_grades: updatedGrades,
+          capstone_project: capstoneVal,
+        })
+        .eq("id", student.id);
+
+      if (error) {
+        setSyncNotice("تم حفظ التقدّم محلياً وسيتم مزامنته عند استقرار الاتصال.");
+      } else {
+        setSyncNotice("");
+      }
+    } catch {
+      setSyncNotice("تم حفظ التقدّم محلياً وسيتم مزامنته عند استقرار الاتصال.");
+    }
   };
 
   const currentLesson =
@@ -1369,9 +1822,22 @@ export default function CodioPlatform() {
 
   const startLesson = (lessonId: string) => {
     const lesson = ALL_LESSONS.find((l) => l.id === lessonId);
-    if (!lesson) return;
+    if (!lesson || !student) return;
+
+    const sameLevelLessons = ALL_LESSONS.filter((l) => l.levelId === lesson.levelId);
+    const idxInLevel = sameLevelLessons.findIndex((l) => l.id === lesson.id);
+    if (
+      !isLessonUnlockedInLevel(
+        sameLevelLessons,
+        idxInLevel,
+        student.completed_lessons || []
+      )
+    ) {
+      return;
+    }
+
     const initialCode =
-      lesson.isCapstone && student?.capstone_project
+      lesson.isCapstone && student.capstone_project
         ? student.capstone_project
         : lesson.steps[0].starterCode;
     setCurrentLessonId(lessonId);
@@ -1411,12 +1877,13 @@ export default function CodioPlatform() {
         setFeedback({
           type: "SUCCESS",
           message: "إجابة صحيحة! أحسنت.",
-          output: result.output,
+          output: result.output || "OK",
         });
       } else {
         setFeedback({
           type: "ERROR",
           message: `إجابة غير صحيحة. ${result.errorHint || ""}`,
+          output: result.output || "",
         });
       }
       return;
@@ -1428,12 +1895,13 @@ export default function CodioPlatform() {
         message: currentLesson.isCapstone
           ? "رائع! مشروعك البرمجي يعمل بنجاح وجاهز للحفظ."
           : "ممتاز! الكود صحيح تماماً.",
-        output: result.output,
+        output: result.output || "OK",
       });
     } else {
       setFeedback({
         type: "ERROR",
         message: result.errorHint || "راجع الكود وحاول مرة أخرى.",
+        output: result.output || "",
       });
     }
   };
@@ -1496,6 +1964,7 @@ export default function CodioPlatform() {
           currentLesson.levelId,
           updatedGrades
         );
+        setSelectedLevel(currentLesson.levelId);
       }
 
       setExamResultModal({
@@ -1522,42 +1991,101 @@ export default function CodioPlatform() {
       updatedGrades,
       currentLesson.isCapstone ? userCode : undefined
     );
+
     setView("MAP");
   };
+
+  const renderVisionFooter = () => (
+    <footer className="max-w-6xl mx-auto px-4 pb-8 pt-2">
+      <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+        <p className="text-xs text-slate-600 font-semibold">
+          منصة <span className="font-extrabold text-slate-900">CODIO</span> • تعلّم البرمجة خطوة بخطوة بوضوح وتطبيق عملي.
+        </p>
+        <button
+          type="button"
+          onClick={() => setShowVisionModal(true)}
+          className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold transition shadow-sm"
+        >
+          رؤية المنصة
+        </button>
+      </div>
+    </footer>
+  );
+
+  const renderVisionModal = () =>
+    showVisionModal ? (
+      <div className="fixed inset-0 z-40 bg-slate-950/60 flex items-center justify-center p-4">
+        <div className="w-full max-w-lg bg-white rounded-3xl border border-slate-200 p-6 space-y-4 shadow-xl text-right">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+            <span className="inline-block px-3 py-1 rounded-xl bg-blue-600 text-white text-xs font-extrabold">
+              رؤية المنصة
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowVisionModal(false)}
+              className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700"
+            >
+              إغلاق
+            </button>
+          </div>
+
+          <h2 className="text-xl font-extrabold text-slate-900">
+            ما هي رؤية منصة CODIO ولماذا أُنشئت؟
+          </h2>
+          <p className="text-sm text-slate-700 leading-relaxed">
+            أُنشئت منصة <strong className="text-blue-700">CODIO</strong> لتجعل تعلّم البرمجة تجربة بسيطة، متدرجة، وممتعة بعيداً عن التعقيد والحفظ النظري الجاف، بحيث يبدأ المتعلّم من الصفر ويصل إلى بناء مشروع كامل خطوة بخطوة.
+          </p>
+          <ul className="space-y-2 text-xs text-slate-700 font-semibold bg-blue-50/70 border border-blue-100 rounded-2xl p-4">
+            <li>• حوار تفاعلي بين «الأستاذ ألفا» والطالب يشرح الفكرة في سياق عملي وقصصي واضح.</li>
+            <li>• بناء تراكمي يشبه قواعد اللغة: كل خطوة تضيف وتبني فوق ما سبقها حتى يتكون الكود الكامل.</li>
+            <li>• تطبيق عملي فوري على الموبايل أو اللابتوب مع قفل تدريجي يضمن إتقان كل درس قبل الانتقال للتالي.</li>
+          </ul>
+
+          <button
+            type="button"
+            onClick={() => setShowVisionModal(false)}
+            className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold transition"
+          >
+            فهمت الرؤية، نكمل التعلّم
+          </button>
+        </div>
+      </div>
+    ) : null;
 
   if (!student) {
     return (
       <div
         dir="rtl"
-        className="min-h-screen bg-sky-50/70 text-slate-800 flex flex-col justify-between p-4"
+        className="min-h-screen bg-slate-50 text-slate-900 flex flex-col justify-between"
       >
-        <div className="flex-1 flex items-center justify-center">
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-sm max-w-md w-full p-6 sm:p-8">
-            <div className="flex items-center justify-center gap-3 mb-3">
-              <div className="bg-indigo-600 text-white font-extrabold px-4 py-1.5 rounded-xl text-xl shadow-sm">
-                CODIO
-              </div>
-              <span className="font-bold text-slate-700">أكاديمية البرمجة</span>
+        <div className="flex-1 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-6 shadow-sm">
+            <div className="text-center mb-6">
+              <span className="inline-block px-3 py-1 rounded-full text-xs font-bold bg-indigo-50 text-indigo-600 mb-2">
+                CODIO • 11 مستويات تفاعلية
+              </span>
+              <h1 className="text-2xl font-extrabold text-slate-900">
+                أهلاً بك في منصة CODIO
+              </h1>
+              <p className="text-sm text-slate-500 mt-1">
+                تعلّم البرمجة خطوة بخطوة مع الأستاذ ألفا من الموبايل أو اللابتوب
+              </p>
             </div>
 
-            <p className="text-center text-xs font-mono text-indigo-700 bg-indigo-50 border border-indigo-100 py-1.5 px-3 rounded-full mb-5">
-              &lt;CodeLab /&gt; • 11 Levels • Mobile &amp; Desktop Ready
-            </p>
-
-            <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1 rounded-2xl mb-6">
+            <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1 rounded-2xl mb-5">
               <button
                 type="button"
                 onClick={() => {
                   setAuthMode("LOGIN");
                   setAuthError("");
                 }}
-                className={`py-2 rounded-xl text-sm font-bold transition cursor-pointer ${
+                className={`py-2 rounded-xl text-sm font-bold transition ${
                   authMode === "LOGIN"
                     ? "bg-white text-indigo-600 shadow-sm"
-                    : "text-slate-500"
+                    : "text-slate-600"
                 }`}
               >
-                دخول بكلمة المرور
+                تسجيل الدخول
               </button>
               <button
                 type="button"
@@ -1565,18 +2093,18 @@ export default function CodioPlatform() {
                   setAuthMode("REGISTER");
                   setAuthError("");
                 }}
-                className={`py-2 rounded-xl text-sm font-bold transition cursor-pointer ${
+                className={`py-2 rounded-xl text-sm font-bold transition ${
                   authMode === "REGISTER"
                     ? "bg-white text-indigo-600 shadow-sm"
-                    : "text-slate-500"
+                    : "text-slate-600"
                 }`}
               >
-                طالب جديد
+                حساب جديد
               </button>
             </div>
 
             {authError && (
-              <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold p-3 rounded-xl mb-4">
+              <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
                 {authError}
               </div>
             )}
@@ -1584,67 +2112,67 @@ export default function CodioPlatform() {
             {authMode === "LOGIN" ? (
               <form onSubmit={handleLogin} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1.5">
-                    كلمة المرور الخاصة بالطالب
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    كلمة المرور
                   </label>
                   <input
                     type="password"
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
-                    placeholder="اكتب كلمة المرور لفتح مستوياتك..."
+                    placeholder="أدخل كلمة المرور الخاصة بك"
                     className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={authLoading}
-                  className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl transition cursor-pointer"
+                  className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-400 text-white font-bold text-sm transition"
                 >
-                  {authLoading ? "جاري التحقق..." : "دخول للمنصة"}
+                  {authLoading ? "جاري الدخول..." : "دخول إلى المنصة"}
                 </button>
               </form>
             ) : (
               <form onSubmit={handleRegister} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1.5">
-                    اسم الطالب
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    الاسم
                   </label>
                   <input
                     type="text"
                     value={regName}
                     onChange={(e) => setRegName(e.target.value)}
-                    placeholder="اكتب اسمك الكامل"
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
+                    placeholder="اكتب اسمك"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1.5">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
                     العمر
                   </label>
                   <input
                     type="number"
                     value={regAge}
                     onChange={(e) => setRegAge(e.target.value)}
-                    placeholder="مثال: 18"
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
+                    placeholder="مثال: 16"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1.5">
-                    كلمة مرور خاصة بك
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    كلمة المرور
                   </label>
                   <input
                     type="password"
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
-                    placeholder="اختر كلمة مرور خاصة بك"
-                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
+                    placeholder="اختر كلمة مرور لحفظ تقدمك"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500 text-sm"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={authLoading}
-                  className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl transition cursor-pointer"
+                  className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-400 text-white font-bold text-sm transition"
                 >
                   {authLoading ? "جاري إنشاء الحساب..." : "إنشاء حساب والبدء"}
                 </button>
@@ -1652,452 +2180,425 @@ export default function CodioPlatform() {
             )}
           </div>
         </div>
-
-        <footer className="max-w-4xl w-full mx-auto mt-6 bg-white/90 border border-slate-200 rounded-2xl px-5 py-3.5 text-center text-xs text-slate-600">
-          <span className="font-extrabold text-indigo-700">عن منصة CODIO:</span>{" "}
-          منصة تعليمية تفاعلية تهدف إلى تبسيط البرمجة بأسلوب قصصي وتدريجي يناسب الجميع على الموبايل واللابتوب، وصولاً إلى بناء كود ومشروع كامل باعتماد الطالب على نفسه.
-        </footer>
+        {renderVisionFooter()}
+        {renderVisionModal()}
       </div>
     );
   }
 
-  const currentLevelLessons = ALL_LESSONS.filter((l) => l.levelId === selectedLevel);
-  const lineCount = Math.max(1, userCode.split("\n").length);
+  const levelLessons = ALL_LESSONS.filter((l) => l.levelId === selectedLevel);
+  const currentLevelMeta =
+    LEVELS_INFO.find((lv) => lv.id === selectedLevel) || LEVELS_INFO[0];
+  const completedSet = new Set(student.completed_lessons || []);
 
   return (
-    <div dir="rtl" className="min-h-screen bg-sky-50/70 text-slate-800 flex flex-col">
-      <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="bg-indigo-600 text-white font-extrabold px-3.5 py-1.5 rounded-xl text-lg tracking-wide shadow-sm">
-            CODIO
-          </div>
-          <div>
-            <div className="text-sm font-extrabold text-slate-800">
-              {student.student_name}
-            </div>
-            <div className="text-xs text-slate-500">
-              العمر: {student.age} • المستوى الحالي: Level {student.current_level} / 11
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <span className="hidden sm:inline-block bg-slate-900 text-emerald-400 font-mono text-xs px-3 py-1 rounded-full">
-            &gt;_ Dev Mode
-          </span>
-          <div className="bg-amber-50 border border-amber-200 px-3 py-1 rounded-full text-xs font-bold text-amber-700">
-            الدروس المكتملة: {student.completed_lessons.length}
-          </div>
-          {view === "LESSON" && (
-            <button
-              onClick={() => setView("MAP")}
-              className="text-xs font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 px-3.5 py-1.5 rounded-xl transition cursor-pointer"
-            >
-              خريطة الـ 11 مستوى
-            </button>
-          )}
-          <button
-            onClick={() => setStudent(null)}
-            className="text-xs font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 px-3 py-1.5 rounded-xl transition cursor-pointer"
-          >
-            خروج
-          </button>
-        </div>
-      </header>
-
-      {view === "MAP" && (
-        <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-8">
-          <div className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-6 mb-6 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+    <div dir="rtl" className="min-h-screen bg-slate-50 text-slate-900 flex flex-col justify-between">
+      <div>
+        <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
+          <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setView("MAP")}
+                className="px-3 py-1.5 rounded-xl bg-indigo-600 text-white font-extrabold text-sm"
+              >
+                CODIO
+              </button>
               <div>
-                <h2 className="text-base font-extrabold text-slate-800">
-                  مسار المستويات الكامل (11 مستوى)
-                </h2>
+                <p className="text-sm font-bold text-slate-800">
+                  مرحباً، {student.student_name}
+                </p>
                 <p className="text-xs text-slate-500">
-                  متاح بالكامل على الموبايل واللابتوب • النجاح في الاختبار الخماسي من 3/5 (جيد) فأعلى، و2/5 فأقل يُعد راسباً.
+                  المستوى الحالي: {student.current_level} من {LEVELS_INFO.length}
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
-              {LEVELS_INFO.map((lvl) => {
-                const isUnlocked = lvl.id <= student.current_level;
-                const grade = student.level_grades[lvl.id.toString()];
-                const isFailed = grade === "راسب";
-
-                return (
-                  <button
-                    key={lvl.id}
-                    onClick={() => isUnlocked && setSelectedLevel(lvl.id)}
-                    disabled={!isUnlocked}
-                    className={`p-3 rounded-2xl border-2 text-right transition cursor-pointer ${
-                      selectedLevel === lvl.id
-                        ? "bg-indigo-50/60 border-indigo-600 shadow-sm"
-                        : isFailed
-                        ? "bg-rose-50/60 border-rose-300"
-                        : isUnlocked
-                        ? "bg-white border-emerald-300 hover:border-indigo-400"
-                        : "bg-slate-100 border-slate-200 opacity-60 cursor-not-allowed"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-extrabold text-indigo-700 font-mono">
-                        L{lvl.id}
-                      </span>
-                      <span className="text-sm font-bold">
-                        {isUnlocked ? "✅" : "🔒"}
-                      </span>
-                    </div>
-                    <div className="text-[11px] font-bold text-slate-700 line-clamp-1">
-                      {lvl.tag}
-                    </div>
-                    {grade && (
-                      <div
-                        className={`mt-1.5 text-[10px] font-extrabold px-1.5 py-0.5 rounded inline-block ${
-                          isFailed
-                            ? "bg-rose-100 text-rose-700"
-                            : "bg-emerald-100 text-emerald-700"
-                        }`}
-                      >
-                        {grade}
-                      </div>
-                    )}
-                  </button>
-                );
-              })}
+            <div className="flex items-center gap-2">
+              {view === "LESSON" && (
+                <button
+                  type="button"
+                  onClick={() => setView("MAP")}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700"
+                >
+                  العودة لخريطة المستويات
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setStudent(null);
+                  setView("MAP");
+                  setFeedback({ type: "IDLE", message: "" });
+                }}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700"
+              >
+                خروج
+              </button>
             </div>
           </div>
-
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-              <div>
-                <span className="bg-indigo-100 text-indigo-700 font-extrabold text-xs px-3 py-1 rounded-full font-mono">
-                  Level {selectedLevel}
-                </span>
-                <h1 className="text-lg sm:text-xl font-extrabold text-slate-800 mt-2">
-                  {LEVELS_INFO.find((l) => l.id === selectedLevel)?.title}
-                </h1>
-              </div>
-
-              {student.level_grades[selectedLevel.toString()] && (
-                <div className="bg-amber-50 border border-amber-300 px-4 py-2 rounded-2xl text-xs font-extrabold text-amber-800">
-                  تقدير المستوى: {student.level_grades[selectedLevel.toString()]}
-                </div>
-              )}
+          {syncNotice && (
+            <div className="bg-amber-50 border-t border-amber-200 text-amber-800 text-xs px-4 py-1.5 text-center font-semibold">
+              {syncNotice}
             </div>
+          )}
+        </header>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-6">
-              {currentLevelLessons.map((lesson, index) => {
-                const isCompleted = student.completed_lessons.includes(lesson.id);
-                const isUnlocked =
-                  index === 0 ||
-                  student.completed_lessons.includes(currentLevelLessons[index - 1].id) ||
-                  isCompleted;
+        {view === "MAP" ? (
+          <main className="max-w-6xl mx-auto px-4 py-6 space-y-6">
+            <section className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm">
+              <h2 className="text-base font-extrabold text-slate-800 mb-3">
+                خريطة الـ 11 مستوى
+              </h2>
+              <div className="flex gap-2 overflow-x-auto pb-2">
+                {LEVELS_INFO.map((lv) => {
+                  const isUnlocked = lv.id <= (student.current_level || 1);
+                  const isSelected = lv.id === selectedLevel;
+                  const grade = student.level_grades?.[lv.id.toString()];
 
-                return (
-                  <div
-                    key={lesson.id}
-                    className={`p-5 rounded-2xl border-2 transition-all flex flex-col justify-between ${
-                      lesson.isCapstone
-                        ? "bg-indigo-50/40 border-indigo-300 sm:col-span-2"
-                        : lesson.isExam
-                        ? "bg-amber-50/60 border-amber-300"
-                        : isCompleted
-                        ? "bg-emerald-50/50 border-emerald-300"
-                        : isUnlocked
-                        ? "bg-white border-indigo-200 hover:border-indigo-400 shadow-sm"
-                        : "bg-slate-100 border-slate-200 opacity-60"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <span
-                          className={`text-xs font-bold px-2.5 py-1 rounded-lg ${
-                            lesson.isCapstone
-                              ? "bg-indigo-600 text-white"
-                              : lesson.isExam
-                              ? "bg-amber-200 text-amber-900"
-                              : "bg-indigo-50 text-indigo-700"
-                          }`}
-                        >
-                          {lesson.number}
-                        </span>
-                        <span className="text-base">
-                          {isCompleted ? "✅" : isUnlocked ? "🔓" : "🔒"}
-                        </span>
-                      </div>
-                      <h2 className="text-base font-bold text-slate-800 mb-4">
-                        {lesson.title}
-                      </h2>
-                    </div>
-
+                  return (
                     <button
-                      onClick={() => startLesson(lesson.id)}
+                      key={lv.id}
+                      type="button"
                       disabled={!isUnlocked}
-                      className={`w-full py-2.5 px-4 rounded-xl font-bold text-sm transition cursor-pointer ${
-                        !isUnlocked
-                          ? "bg-slate-300 text-slate-500 cursor-not-allowed"
-                          : isCompleted
-                          ? "bg-emerald-600 hover:bg-emerald-700 text-white"
-                          : "bg-indigo-600 hover:bg-indigo-700 text-white"
+                      onClick={() => setSelectedLevel(lv.id)}
+                      className={`shrink-0 px-4 py-2.5 rounded-2xl border text-right transition ${
+                        isSelected
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : isUnlocked
+                          ? "bg-white text-slate-800 border-slate-200 hover:border-indigo-300"
+                          : "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed"
                       }`}
                     >
-                      {!isUnlocked
-                        ? "أكمل الجزء السابق أولاً"
-                        : lesson.isCapstone
-                        ? "افتح مشروع التخرج"
-                        : lesson.isExam
-                        ? "ابدأ الاختبار (5 أسئلة)"
-                        : isCompleted
-                        ? "مراجعة الدرس"
-                        : "ابدأ الدرس"}
+                      <div className="text-xs font-extrabold">المستوى {lv.id}</div>
+                      <div className="text-[11px] opacity-85">{lv.tag}</div>
+                      {grade && (
+                        <div
+                          className={`mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full inline-block ${
+                            isSelected
+                              ? "bg-white/20 text-white"
+                              : "bg-emerald-50 text-emerald-700"
+                          }`}
+                        >
+                          {grade}
+                        </div>
+                      )}
                     </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </main>
-      )}
+                  );
+                })}
+              </div>
+            </section>
 
-      {view === "LESSON" && (
-        <main className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-6 bg-white rounded-3xl border border-slate-200 shadow-sm p-5 sm:p-6 flex flex-col justify-between">
-            <div>
-              <div className="border-b border-slate-100 pb-3 mb-4">
-                <span className="text-xs font-bold text-indigo-600 font-mono">
-                  Level {currentLesson.levelId} • {currentLesson.number} • Step {stepIndex + 1}/
-                  {currentLesson.steps.length}
-                </span>
-                <h1 className="text-base sm:text-lg font-extrabold text-slate-800">
-                  {currentLesson.title}
-                </h1>
+            <section className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+                <div>
+                  <span className="text-xs font-bold text-indigo-600">
+                    {currentLevelMeta.tag}
+                  </span>
+                  <h1 className="text-xl font-extrabold text-slate-900">
+                    {currentLevelMeta.title}
+                  </h1>
+                </div>
+                {student.level_grades?.[selectedLevel.toString()] && (
+                  <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    تقييم المستوى: {student.level_grades[selectedLevel.toString()]}
+                  </span>
+                )}
               </div>
 
-              <div className="space-y-4 max-h-[380px] overflow-y-auto pl-1">
-                {currentStep.dialogue.slice(0, visibleDialogueCount).map((turn, idx) =>
-                  turn.speaker === "teacher" ? (
-                    <div key={idx} className="flex items-start gap-3">
-                      <div className="w-10 h-10 rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-sm font-extrabold shrink-0 shadow-sm">
-                        α
-                      </div>
-                      <div className="bg-indigo-50 border border-indigo-100 rounded-2xl rounded-tr-none p-3.5 flex-1">
-                        <div className="text-xs font-extrabold text-indigo-700 mb-1">
-                          الأستاذ ألفا
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {levelLessons.map((lesson, idx) => {
+                  const isDone = completedSet.has(lesson.id);
+                  const unlocked = isLessonUnlockedInLevel(
+                    levelLessons,
+                    idx,
+                    student.completed_lessons || []
+                  );
+                  const prevLesson = idx > 0 ? levelLessons[idx - 1] : null;
+
+                  return (
+                    <div
+                      key={lesson.id}
+                      className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${
+                        unlocked
+                          ? "border-slate-200 bg-slate-50/50"
+                          : "border-slate-200/80 bg-slate-100/70 opacity-80"
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className="text-xs font-extrabold text-indigo-600">
+                            {lesson.number}
+                          </span>
+                          {isDone ? (
+                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                              مكتمل
+                            </span>
+                          ) : unlocked ? (
+                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
+                              متاح الآن
+                            </span>
+                          ) : (
+                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-600">
+                              مغلق 🔒
+                            </span>
+                          )}
                         </div>
-                        <p className="text-sm leading-relaxed text-slate-700">
-                          {turn.text}
-                        </p>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          {lesson.title}
+                        </h3>
+                        {!unlocked && prevLesson && (
+                          <p className="text-[11px] text-slate-500 mt-1.5">
+                            أكمل «{prevLesson.number}» أولاً لفتح هذا الجزء.
+                          </p>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!unlocked}
+                        onClick={() => startLesson(lesson.id)}
+                        className={`w-full py-2.5 rounded-xl text-xs font-bold transition ${
+                          unlocked
+                            ? "bg-indigo-600 hover:bg-indigo-500 text-white"
+                            : "bg-slate-200 text-slate-500 cursor-not-allowed"
+                        }`}
+                      >
+                        {!unlocked
+                          ? `مغلق (أكمل ${prevLesson?.number || "السابق"})`
+                          : isDone
+                          ? "إعادة التدريب / المراجعة"
+                          : "ابدأ الآن"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </main>
+        ) : (
+          <main className="max-w-6xl mx-auto px-4 py-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="space-y-4">
+              <div className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-indigo-600">
+                    {currentLesson.number} • المستوى {currentLesson.levelId}
+                  </span>
+                  {currentLesson.isExam && (
+                    <span className="text-xs font-bold text-slate-600">
+                      السؤال {stepIndex + 1} من {currentLesson.steps.length}
+                    </span>
+                  )}
+                </div>
+
+                <h1 className="text-lg font-extrabold text-slate-900">
+                  {currentLesson.title}
+                </h1>
+
+                <div className="space-y-3">
+                  {currentStep.dialogue
+                    .slice(0, visibleDialogueCount)
+                    .map((turn, idx) => (
+                      <div
+                        key={idx}
+                        className={`rounded-2xl p-3.5 text-sm leading-relaxed ${
+                          turn.speaker === "teacher"
+                            ? "bg-indigo-50 border border-indigo-100 text-slate-800"
+                            : "bg-slate-100 border border-slate-200 text-slate-800"
+                        }`}
+                      >
+                        <div className="text-xs font-extrabold mb-1 text-indigo-700">
+                          {turn.speaker === "teacher" ? "الأستاذ ألفا" : "الطالب"}
+                        </div>
+                        <p>{turn.text}</p>
                         {turn.codeExample && (
                           <pre
                             dir="ltr"
-                            className="mt-2.5 bg-slate-900 text-sky-300 font-mono text-xs p-3 rounded-xl overflow-x-auto"
+                            className="mt-2 p-2.5 rounded-xl bg-slate-900 text-emerald-400 font-mono text-xs overflow-x-auto text-left"
                           >
                             {turn.codeExample}
                           </pre>
                         )}
                       </div>
-                    </div>
-                  ) : (
-                    <div key={idx} className="flex items-start justify-end gap-3">
-                      <div className="bg-emerald-50 border border-emerald-200 rounded-2xl rounded-tl-none p-3.5 max-w-[85%]">
-                        <div className="text-xs font-extrabold text-emerald-700 mb-1">
-                          {student.student_name}
-                        </div>
-                        <p className="text-sm text-slate-700">{turn.text}</p>
-                      </div>
-                      <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center text-xs font-extrabold shrink-0">
-                        {student.student_name.slice(0, 2)}
-                      </div>
-                    </div>
-                  )
-                )}
-              </div>
-
-              {!isDialogueFinished ? (
-                <div className="mt-4 flex justify-end">
-                  <button
-                    onClick={() => setVisibleDialogueCount((c) => c + 1)}
-                    className="bg-sky-500 hover:bg-sky-600 text-white font-bold text-sm py-2 px-5 rounded-2xl shadow-sm transition cursor-pointer"
-                  >
-                    متابعة الحوار
-                  </button>
+                    ))}
                 </div>
-              ) : (
-                <div className="mt-4 bg-amber-50 border border-amber-200 rounded-2xl p-4">
-                  <div className="text-xs font-extrabold text-amber-800 mb-1">
-                    المطلوب تنفيذه الآن:
+
+                {!isDialogueFinished && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setVisibleDialogueCount((c) =>
+                        Math.min(c + 1, currentStep.dialogue.length)
+                      )
+                    }
+                    className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold"
+                  >
+                    متابعة الحوار مع الأستاذ ألفا
+                  </button>
+                )}
+
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200">
+                  <div className="text-xs font-extrabold text-amber-900 mb-1">
+                    المطلوب تنفيذه:
                   </div>
-                  <p className="text-sm font-bold text-slate-800">
+                  <p className="text-sm font-semibold text-amber-950">
                     {currentStep.taskPrompt}
                   </p>
                 </div>
-              )}
+              </div>
             </div>
 
-            {feedback.type !== "IDLE" && (
-              <div
-                className={`mt-4 p-4 rounded-2xl border-2 ${
-                  feedback.type === "SUCCESS"
-                    ? "bg-emerald-50 border-emerald-400 text-emerald-900"
-                    : "bg-rose-50 border-rose-400 text-rose-900"
-                }`}
-              >
-                <div className="font-extrabold text-sm mb-1">
-                  {feedback.type === "SUCCESS" ? "تم التحقق بنجاح" : "ملاحظة الكود:"}
+            <div className="space-y-4">
+              <div className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-extrabold text-slate-700">
+                    محرر الأكواد (JavaScript)
+                  </span>
+                  <span className="text-[11px] text-slate-400 font-mono">
+                    editor.js
+                  </span>
                 </div>
-                <p className="text-sm whitespace-pre-line">{feedback.message}</p>
 
-                {(feedback.type === "SUCCESS" || currentLesson.isExam) && (
+                <div className="flex flex-wrap gap-1.5 mb-2.5">
+                  {MOBILE_SNIPPETS.map((snip) => (
+                    <button
+                      key={snip}
+                      type="button"
+                      onClick={() => insertSnippet(snip)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-mono text-xs font-bold"
+                    >
+                      {snip}
+                    </button>
+                  ))}
+                </div>
+
+                <textarea
+                  dir="ltr"
+                  value={userCode}
+                  disabled={
+                    !isDialogueFinished ||
+                    feedback.type === "SUCCESS" ||
+                    (currentLesson.isExam && feedback.type !== "IDLE")
+                  }
+                  onChange={(e) => {
+                    setUserCode(e.target.value);
+                    if (feedback.type === "ERROR") {
+                      setFeedback({ type: "IDLE", message: "", output: "" });
+                    }
+                  }}
+                  placeholder={
+                    isDialogueFinished
+                      ? currentStep.placeholder
+                      : "أكمل الحوار أولاً لفتح محرر الأكواد..."
+                  }
+                  className="w-full flex-1 min-h-[200px] bg-slate-950 text-emerald-400 font-mono text-sm p-4 rounded-2xl focus:outline-none text-left"
+                />
+
+                <button
+                  type="button"
+                  onClick={handleRunCode}
+                  disabled={
+                    !isDialogueFinished ||
+                    feedback.type === "SUCCESS" ||
+                    (currentLesson.isExam && feedback.type !== "IDLE")
+                  }
+                  className="mt-4 w-full bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 text-white font-bold py-3 rounded-xl transition flex items-center justify-center gap-2"
+                >
+                  <span className="font-mono text-xs">&gt;_</span>
+                  <span>تشغيل وفحص الكود</span>
+                </button>
+
+                {feedback.type !== "IDLE" && (
+                  <div
+                    className={`mt-4 p-3.5 rounded-2xl text-xs font-bold leading-relaxed ${
+                      feedback.type === "SUCCESS"
+                        ? "bg-emerald-50 border border-emerald-200 text-emerald-800"
+                        : "bg-rose-50 border border-rose-200 text-rose-800"
+                    }`}
+                  >
+                    {feedback.message}
+                  </div>
+                )}
+
+                {feedback.type === "SUCCESS" && (
                   <button
+                    type="button"
                     onClick={handleNextStep}
-                    className="mt-3 w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-4 rounded-xl transition cursor-pointer"
+                    className="mt-3 w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-extrabold transition"
                   >
                     {stepIndex + 1 < currentLesson.steps.length
                       ? "السؤال التالي"
                       : currentLesson.isExam
-                      ? "عرض نتيجة وتقدير الاختبار"
+                      ? "إنهاء الاختبار وعرض التقدير"
                       : currentLesson.isCapstone
-                      ? "حفظ مشروع التخرج والعودة"
-                      : "إنهاء الدرس وحفظ التقدم"}
+                      ? "حفظ مشروع التخرج وإكمال المستوى 11"
+                      : "إكمال الدرس وفتح الخطوة التالية"}
                   </button>
                 )}
               </div>
-            )}
-          </section>
 
-          <section className="lg:col-span-6 flex flex-col gap-4">
-            <div className="bg-slate-900 rounded-3xl p-5 shadow-md flex-1 flex flex-col">
-              <div className="flex items-center justify-between border-b border-slate-700 pb-3 mb-3">
-                <div className="flex items-center gap-2">
-                  <span className="w-3 h-3 rounded-full bg-rose-500"></span>
-                  <span className="w-3 h-3 rounded-full bg-amber-400"></span>
-                  <span className="w-3 h-3 rounded-full bg-emerald-500"></span>
-                  <span className="text-xs font-mono text-slate-300 mr-2">
-                    {currentLesson.isCapstone ? "capstone-project.js" : "code-lab.js"}
+              <div className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-700 mb-2">
+                  <span>مخرجات التنفيذ (Console Output):</span>
+                  <span className="font-mono text-[11px] text-slate-400">
+                    stdout
                   </span>
                 </div>
-                <span className="text-xs font-mono text-emerald-400">
-                  Lines: {lineCount} • JS
-                </span>
-              </div>
-
-              <div
-                dir="ltr"
-                className="flex items-center gap-1.5 overflow-x-auto pb-2.5 mb-2.5 border-b border-slate-800"
-              >
-                {MOBILE_SNIPPETS.map((snip) => (
-                  <button
-                    key={snip}
-                    type="button"
-                    onClick={() => insertSnippet(snip)}
-                    disabled={!isDialogueFinished}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-sky-300 font-mono text-xs shrink-0 transition cursor-pointer"
-                  >
-                    {snip}
-                  </button>
-                ))}
-              </div>
-
-              <textarea
-                dir="ltr"
-                value={userCode}
-                onChange={(e) => {
-                  setUserCode(e.target.value);
-                  if (feedback.type === "ERROR" && !currentLesson.isExam) {
-                    setFeedback({ type: "IDLE", message: "" });
-                  }
-                }}
-                disabled={
-                  !isDialogueFinished ||
-                  feedback.type === "SUCCESS" ||
-                  (currentLesson.isExam && feedback.type !== "IDLE")
-                }
-                placeholder={
-                  isDialogueFinished
-                    ? currentStep.placeholder
-                    : "أكمل الحوار أولاً لفتح محرر الأكواد..."
-                }
-                className="w-full flex-1 min-h-[200px] bg-slate-950 text-emerald-400 font-mono text-sm sm:text-base p-4 rounded-2xl border border-slate-800 focus:outline-none focus:border-indigo-500 resize-none disabled:opacity-50"
-              />
-
-              <button
-                onClick={handleRunCode}
-                disabled={
-                  !isDialogueFinished ||
-                  feedback.type === "SUCCESS" ||
-                  (currentLesson.isExam && feedback.type !== "IDLE")
-                }
-                className="mt-4 w-full bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 disabled:text-slate-500 text-white font-bold py-3.5 px-5 rounded-2xl transition flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <span className="font-mono text-xs">&gt;_</span>
-                <span>تشغيل وفحص الكود</span>
-              </button>
-            </div>
-
-            <div className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-500 mb-2">
-                <span>مخرجات التنفيذ (Console Output):</span>
-                <span className="font-mono text-[11px] text-slate-400">stdout</span>
-              </div>
-              <div
-                dir="ltr"
-                className="bg-slate-900 rounded-xl p-3.5 font-mono text-sm min-h-[56px] flex items-center text-emerald-400"
-              >
-                {feedback.output ? (
-                  <span className="font-bold">&gt; {feedback.output}</span>
-                ) : (
-                  <span className="text-slate-400 text-xs font-mono">
-                    // Ready to run code...
-                  </span>
-                )}
+                <div
+                  dir="ltr"
+                  className="bg-slate-900 rounded-xl p-3.5 font-mono text-sm min-h-[56px] text-left whitespace-pre-wrap"
+                >
+                  {feedback.output ? (
+                    <span className="font-bold text-emerald-400">
+                      &gt; {feedback.output}
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">
+                      // Ready to run code...
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-          </section>
-        </main>
-      )}
+          </main>
+        )}
+      </div>
 
-      <footer className="max-w-5xl w-full mx-auto px-4 sm:px-8 pb-6">
-        <div className="bg-white border border-slate-200 rounded-2xl px-5 py-3.5 text-center text-xs text-slate-600 shadow-xs">
-          <span className="font-extrabold text-indigo-700">رؤية منصة CODIO:</span>{" "}
-          تهدف المنصة إلى تمكين كل متعلم من فهم أساسيات البرمجة والتدرج خطوة بخطوة على الموبايل أو اللابتوب حتى يصبح قادراً على كتابة كود وبناء مشروع كامل بنفسه.
-        </div>
-      </footer>
+      {renderVisionFooter()}
+      {renderVisionModal()}
 
-      {examResultModal && examResultModal.show && (
-        <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-8 text-center border border-slate-200 shadow-xl">
-            <h2 className="text-xl font-extrabold text-slate-800 mb-2">
+      {examResultModal?.show && (
+        <div className="fixed inset-0 z-30 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-6 text-center space-y-4 shadow-xl">
+            <h2 className="text-xl font-extrabold text-slate-900">
               نتيجة اختبار المستوى {currentLesson.levelId}
             </h2>
-            <p className="text-sm text-slate-600 mb-4">
+            <p className="text-sm font-bold text-slate-700">
               الدرجة: {examResultModal.score} من {examResultModal.total}
             </p>
-
             <div
-              className={`py-3 px-4 rounded-2xl font-extrabold text-lg mb-4 ${
+              className={`inline-block px-4 py-1.5 rounded-full text-sm font-extrabold ${
                 examResultModal.passed
-                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                  : "bg-rose-50 text-rose-700 border border-rose-200"
+                  ? "bg-emerald-100 text-emerald-800"
+                  : "bg-rose-100 text-rose-800"
               }`}
             >
               التقدير: {examResultModal.grade}
             </div>
-
-            <p className="text-sm text-slate-600 mb-6">
+            <p className="text-xs text-slate-600 leading-relaxed">
               {examResultModal.passed
-                ? "مبروك اجتياز المستوى بتقدير مستحق، وتم فتح المستوى التالي."
-                : "تقديرك أقل من جيد (راسب). يجب إعادة المستوى والمحاولة مرة أخرى للانتقال للمستوى التالي."}
+                ? "مبروك اجتياز المستوى! تم فتح المستوى التالي وحفظ نتيجتك."
+                : "يلزم الحصول على 3 من 5 على الأقل لاجتياز المستوى. أعد محاولة المستوى من جديد."}
             </p>
-
             <button
+              type="button"
               onClick={() => {
                 setExamResultModal(null);
                 setView("MAP");
               }}
-              className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl transition cursor-pointer"
+              className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold"
             >
-              العودة لخريطة المستويات
+              العودة إلى خريطة المستويات
             </button>
           </div>
         </div>
